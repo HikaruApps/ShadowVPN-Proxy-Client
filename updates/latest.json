@@ -1,15 +1,15 @@
 {
-  "version": "0.26.0",
-  "notes": "ShadowVPN Desktop v0.26.0",
-  "pub_date": "2026-11-04T21:25:25Z",
+  "version": "0.27.0",
+  "notes": "ShadowVPN Desktop v0.27.0",
+  "pub_date": "2026-12-02T19:25:31Z",
   "platforms": {
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRUVJrcEdKNkRMdWttSlh1OHNXQmlzU1lEVGdBNlNaaFZiL3pnY2JSTmtvYjZjSkJCYmRUREh0TnQ1VGlSZDlpUGoxZXdMSlVPQ2VEenRFL3dEOGY0d1JoZzVzbldPbmdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkzODI3NTI1CWZpbGU6U2hhZG93VlBOXzAuMjYuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yNi4wCkV1THRiOU9oaGJYNXdERTdCSjJCbFg1VjhTL2I5VFUrOHlnYm8rSjJLVllVSEh4YTdidlRMQTQ0NngxRlZJdmsyaDJlZ2JxVkh6dUxrR3RIeUJnS0J3PT0K",
-      "url": "https://github.com/HikaruApps/ShadowVPN-Proxy-Client/releases/download/v0.26.0/ShadowVPN_0.26.0_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRUVJrcEdKNkRMdWdIR3p4clM0V3RZZ2hwSGpOM010bmZkY1MwaXo3eGZWMUdpUFJ6NUQvNU92ZWk0MEN1NUVpenZncGtkbGk3eWs1Mm5ZejVLZVowSlczWndhajlOaWdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjM5NTMxCWZpbGU6U2hhZG93VlBOXzAuMjcuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yNy4wCnRBeDNqTUVyZWx6M2dIemdOYnJjZGUvdEczVFlvdXV1cnl1aG1TZi9zMU9Cd2xVaHFIVmt4TWlMeTZ4dE9GOFJZTytyVEM1Q00zd2IxbjRQT1hJMkJRPT0K",
+      "url": "https://github.com/HikaruApps/ShadowVPN-Proxy-Client/releases/download/v0.27.0/ShadowVPN_0.27.0_x64-setup.exe"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRUVJrcEdKNkRMdWttSlh1OHNXQmlzU1lEVGdBNlNaaFZiL3pnY2JSTmtvYjZjSkJCYmRUREh0TnQ1VGlSZDlpUGoxZXdMSlVPQ2VEenRFL3dEOGY0d1JoZzVzbldPbmdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkzODI3NTI1CWZpbGU6U2hhZG93VlBOXzAuMjYuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yNi4wCkV1THRiOU9oaGJYNXdERTdCSjJCbFg1VjhTL2I5VFUrOHlnYm8rSjJLVllVSEh4YTdidlRMQTQ0NngxRlZJdmsyaDJlZ2JxVkh6dUxrR3RIeUJnS0J3PT0K",
-      "url": "https://github.com/HikaruApps/ShadowVPN-Proxy-Client/releases/download/v0.26.0/ShadowVPN_0.26.0_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRUVJrcEdKNkRMdWdIR3p4clM0V3RZZ2hwSGpOM010bmZkY1MwaXo3eGZWMUdpUFJ6NUQvNU92ZWk0MEN1NUVpenZncGtkbGk3eWs1Mm5ZejVLZVowSlczWndhajlOaWdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjM5NTMxCWZpbGU6U2hhZG93VlBOXzAuMjcuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yNy4wCnRBeDNqTUVyZWx6M2dIemdOYnJjZGUvdEczVFlvdXV1cnl1aG1TZi9zMU9Cd2xVaHFIVmt4TWlMeTZ4dE9GOFJZTytyVEM1Q00zd2IxbjRQT1hJMkJRPT0K",
+      "url": "https://github.com/HikaruApps/ShadowVPN-Proxy-Client/releases/download/v0.27.0/ShadowVPN_0.27.0_x64-setup.exe"
     }
   }
 }
