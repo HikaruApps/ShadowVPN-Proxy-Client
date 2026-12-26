@@ -19,14 +19,14 @@ jobs:
       CGO_ENABLED: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: lts/*
       - name: Test renderer
@@ -47,7 +47,14 @@ jobs:
         run: |
           go test -mod=readonly -c -o ../bin/network.test.exe .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & ../bin/network.test.exe -test.run '^TestIsolatedWintunAndWFP$' -test.timeout 90s -test.v
+          $output = & ../bin/network.test.exe -test.run '^TestIsolatedWintunAndWFP$' -test.timeout 90s -test.v 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $details = ($output | Select-Object -First 18) -join ' | '
+            Write-Host "::error title=Windows adapter test::$details"
+            exit $code
+          }
       - name: Build core
         working-directory: backend
         run: go build -mod=readonly -o ../bin/shadowvpn-core.exe .
