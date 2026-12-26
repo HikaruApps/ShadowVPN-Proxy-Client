@@ -47,7 +47,7 @@ jobs:
         run: |
           go test -mod=readonly -c -o ../bin/network.test.exe .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $output = & ../bin/network.test.exe -test.run '^TestIsolatedWintunAndWFP$' -test.timeout 90s -test.v 2>&1
+          $output = & ../bin/network.test.exe '-test.run=^TestIsolatedWintunAndWFP$' '-test.timeout=90s' '-test.v' 2>&1
           $code = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) {

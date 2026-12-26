@@ -6,10 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -391,6 +389,7 @@ func (w *worker) connect(ctx context.Context, r request) error {
 			w.logf("auto observer skipped invalid or unresolved profile name=%q", name)
 		}
 		selected = &autoProfiles[0]
+		routing.UseBackupProbe = best.backupProbe
 		w.logf("auto selection completed profile_id=%s name=%q latency_ms=%d", selected.ID, selected.Name, best.LatencyMS)
 		w.logf("continuous auto monitor prepared candidates=%d interval=%s", len(autoProfiles), autoProbeInterval)
 	} else {
@@ -657,26 +656,6 @@ func instanceDial(instance *core.Instance) func(context.Context, string, string)
 	}
 }
 
-// probeThroughInstance makes a real HTTPS request through Xray's dispatcher,
-// not the system's direct connection.
-func probeThroughInstance(ctx context.Context, instance *core.Instance, timeout time.Duration) error {
-	transport := &http.Transport{DialContext: instanceDial(instance), TLSHandshakeTimeout: timeout}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: timeout}
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://www.gstatic.com/generate_204", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
-	}
-	return nil
-}
 func normalizedSyncTrigger(reason string) string {
 	switch reason {
 	case "startup", "automatic", "cache":

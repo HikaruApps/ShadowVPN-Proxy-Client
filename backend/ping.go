@@ -17,6 +17,7 @@ import (
 )
 
 type PingResult struct {
+	backupProbe     bool
 	ID              string `json:"id"`
 	LatencyMS       int64  `json:"latencyMs,omitempty"`
 	Available       bool   `json:"available"`
@@ -24,6 +25,7 @@ type PingResult struct {
 }
 
 type pingOptions struct {
+	backupProbe       *bool
 	Run               uint32
 	progress          chan<- PingResult
 	Fragmentation     bool
@@ -201,13 +203,19 @@ func httpPingResolved(ctx context.Context, resolved Profile, method string, opti
 		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 7 * time.Second,
 	}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 9 * time.Second}
-	auto := method == "auto"
-	if auto {
-		method = "get"
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if method == "auto" {
+		started := time.Now()
+		backup, err := checkConnectivity(ctx, transport, 9*time.Second)
+		if err != nil {
+			return 0, "", err
+		}
+		if options.backupProbe != nil {
+			*options.backupProbe = backup
+		}
+		return max(1, time.Since(started).Milliseconds()), resolved.Address, nil
 	}
-	request, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), "https://www.gstatic.com/generate_204", nil)
+	client := &http.Client{Transport: transport, Timeout: 9 * time.Second}
+	request, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), primaryCheckURL, nil)
 	if err != nil {
 		return 0, "", err
 	}
@@ -221,7 +229,7 @@ func httpPingResolved(ctx context.Context, resolved Profile, method string, opti
 	if method == "get" {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	}
-	if (auto && response.StatusCode != http.StatusNoContent) || response.StatusCode < 200 || response.StatusCode >= 500 {
+	if response.StatusCode < 200 || response.StatusCode >= 500 {
 		return 0, "", fmt.Errorf("probe returned HTTP %d", response.StatusCode)
 	}
 	latency := time.Since(started).Milliseconds()
@@ -261,12 +269,15 @@ func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, m
 			for index := range jobs {
 				profile := profiles[index]
 				var latency int64
+				var backup bool
 				var resolvedAddress string
 				var err error
 				if ctx.Err() != nil {
 					err = ctx.Err()
 				} else if method == "head" || method == "get" || method == "auto" {
-					latency, resolvedAddress, err = httpPingProfileWithOptions(ctx, profile, method, options)
+					candidate := options
+					candidate.backupProbe = &backup
+					latency, resolvedAddress, err = httpPingProfileWithOptions(ctx, profile, method, candidate)
 					// Compare actual tunnel latency without waiting for every dead
 					// endpoint. Xray keeps observing the rest after startup.
 					if method == "auto" && err == nil {
@@ -283,7 +294,7 @@ func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, m
 						latency, resolvedAddress, err = tcpPingEndpointWithOptions(ctx, profile.Address, profile.Port, options)
 					}
 				}
-				results[index] = PingResult{ID: profile.ID, LatencyMS: latency, Available: err == nil, ResolvedAddress: resolvedAddress}
+				results[index] = PingResult{ID: profile.ID, LatencyMS: latency, Available: err == nil, backupProbe: backup, ResolvedAddress: resolvedAddress}
 				if options.progress != nil && ctx.Err() == nil {
 					options.progress <- results[index]
 				}

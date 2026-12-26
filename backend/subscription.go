@@ -748,11 +748,12 @@ func makeConfigWithOptions(p Profile, dnsID string, customServers []string, frag
 }
 
 type routingOptions struct {
-	Network       networkOptions
-	Managed       bool
-	Mode          string
-	DirectDomains []string
-	IPRules       []string
+	UseBackupProbe bool
+	Network        networkOptions
+	Managed        bool
+	Mode           string
+	DirectDomains  []string
+	IPRules        []string
 	// Processes are executable names (without .exe) matched by Xray's
 	// process rule; written as app:steam.exe in the rule list.
 	Processes []string
@@ -1124,9 +1125,13 @@ func makeAutoConfigWithRoutingAndDoH(profiles []Profile, dnsID string, customSer
 	}
 	config := runtimeConfigWithRouting(outbounds, dns, outboundInterface, routing)
 	fallbackTag := "auto-" + profiles[0].ID
+	probeURL := primaryCheckURL
+	if routing.UseBackupProbe {
+		probeURL = backupCheckURL
+	}
 	config["observatory"] = map[string]any{
 		"subjectSelector":   []string{"auto-"},
-		"probeUrl":          "https://www.gstatic.com/generate_204",
+		"probeUrl":          probeURL,
 		"probeInterval":     autoProbeInterval,
 		"enableConcurrency": true,
 	}
