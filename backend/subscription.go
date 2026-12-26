@@ -335,22 +335,19 @@ type subscriptionFetchResult struct {
 
 // Preserve the original ID for the first occurrence (existing favorites).
 // Copies need distinct, repeatable IDs for selection, ping and favorites.
-func mergeSubscriptionProfiles(profileSets ...[]Profile) []Profile {
-	seen := make(map[string]int)
-	var merged []Profile
-	for _, profiles := range profileSets {
-		for _, profile := range profiles {
-			key := profile.connectionID()
-			if n := seen[key]; n > 0 {
-				profile.duplicateOf = key
-				sum := sha256.Sum256([]byte(fmt.Sprintf("copy:%s:%d", key, n)))
-				profile.ID = hex.EncodeToString(sum[:12])
-			}
-			seen[key]++
-			merged = append(merged, profile)
+type profileOccurrences map[string]int
+
+func (seen profileOccurrences) assign(profiles []Profile) {
+	for i := range profiles {
+		profile := &profiles[i]
+		key := profile.connectionID()
+		if n := seen[key]; n > 0 {
+			profile.duplicateOf = key
+			sum := sha256.Sum256([]byte(fmt.Sprintf("copy:%s:%d", key, n)))
+			profile.ID = hex.EncodeToString(sum[:12])
 		}
+		seen[key]++
 	}
-	return merged
 }
 
 func (p Profile) connectionID() string {
@@ -385,12 +382,16 @@ func fetchSubscriptions(ctx context.Context, addresses []string, excludeDuplicat
 	}
 	wait.Wait()
 
-	sets := make([][]Profile, 0, len(results))
+	var merged []Profile
+	seen := make(profileOccurrences)
 	statuses := make([]subscriptionSourceStatus, 0, len(results))
 	totalSkipped := 0
 	successful := 0
 	firstError := ""
 	for _, result := range results {
+		// Count even hidden copies so changing one subscription's filter
+		// never reassigns the favorites of a later source.
+		seen.assign(result.profiles)
 		if result.index < len(excludeDuplicates) && excludeDuplicates[result.index] {
 			result.profiles = uniqueProfiles(result.profiles)
 		}
@@ -402,7 +403,7 @@ func fetchSubscriptions(ctx context.Context, addresses []string, excludeDuplicat
 			}
 		} else {
 			successful++
-			sets = append(sets, result.profiles)
+			merged = append(merged, result.profiles...)
 			totalSkipped += result.skipped
 		}
 		statuses = append(statuses, status)
@@ -413,7 +414,7 @@ func fetchSubscriptions(ctx context.Context, addresses []string, excludeDuplicat
 		}
 		return nil, statuses, 0, errors.New(firstError)
 	}
-	return mergeSubscriptionProfiles(sets...), statuses, totalSkipped, nil
+	return merged, statuses, totalSkipped, nil
 }
 func parseSubscription(b []byte) ([]Profile, error) {
 	return parseSubscriptionWithStats(b, nil)
@@ -495,7 +496,8 @@ func parseSubscriptionWithStats(b []byte, skippedUnsupported *int) ([]Profile, e
 	if endpoints > maxSubscriptionHosts {
 		return nil, errors.New("В подписке больше 500 серверов")
 	}
-	return mergeSubscriptionProfiles(profiles), nil
+	make(profileOccurrences).assign(profiles)
+	return profiles, nil
 }
 
 var subscriptionLinkBoundary = regexp.MustCompile("[ \\t]+([A-Za-z][A-Za-z0-9+.-]*://)")

@@ -99,6 +99,11 @@ func TestDuplicatesPerSubscriptionAndCache(t *testing.T) {
 	if filtered[1].ID != before[1].ID || filtered[2].Name != "Финляндия gRPC" {
 		t.Fatal("deduplication removed a distinct transport or changed the original ID")
 	}
+	for i, p := range filtered[3:] {
+		if p.ID != before[4+i].ID {
+			t.Fatal("filtering the first subscription changed the second one's IDs")
+		}
+	}
 	load([]bool{false, true}, 4, 3)
 	after := load(nil, 4, 4)
 	for i := range before {
@@ -116,7 +121,8 @@ func TestSharedBalancerPing(t *testing.T) {
 	defer listener.Close()
 	peer := Profile{ID: "fi", Address: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port}
 	group := Profile{ID: "pool", Members: []Profile{peer}, MemberCount: 1}
-	profiles := mergeSubscriptionProfiles([]Profile{group, peer, peer})
+	profiles := []Profile{group, peer, peer}
+	make(profileOccurrences).assign(profiles)
 	progress := make(chan PingResult, 4)
 	got := pingProfilesWithAutoMethodOptions(context.Background(), profiles, "tcp", pingOptions{progress: progress})
 	if len(got) != 5 || len(progress) != 1 {

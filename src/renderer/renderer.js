@@ -1979,8 +1979,9 @@ async function saveManagedSubscription() {
       ? activeSubscriptionState(changed.state)
       : { items: changed.state.items.filter(item => item.id === changedId) };
     const sourceIndex = changed.state.activeId ? 0 : changed.state.items.findIndex(item => item.id === changedId);
-    // A new link has no saved copy, so it is downloaded; the others stay cached.
-    const imported = await requestSubscriptionList(requestedState, edited ? "manual" : "cache");
+    // A filter change can reuse the raw feed even when the source is offline.
+    const filterOnly = edited?.url === value && edited.excludeDuplicates !== excludeDuplicates.checked;
+    const imported = await requestSubscriptionList(requestedState, edited && !filterOnly ? "manual" : "cache");
     const sourceError = imported.sources?.find(source => source.index === sourceIndex)?.error;
     if (sourceError) throw new Error(sourceError);
     if (changedIsVisible) applyImportedProfiles(imported);

@@ -104,7 +104,8 @@ func TestMergeSubscriptionProfilesPreservesOrderAndCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	merged := mergeSubscriptionProfiles(first, []Profile{first[0], secondProfile})
+	merged := append(first, first[0], secondProfile)
+	make(profileOccurrences).assign(merged)
 	if len(merged) != 3 || merged[0].ID != first[0].ID || merged[1].ID == first[0].ID || merged[2].ID != secondProfile.ID {
 		t.Fatalf("unexpected merged profiles: %#v", merged)
 	}
