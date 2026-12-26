@@ -23,15 +23,20 @@ import (
 	"golang.org/x/net/idna"
 )
 
+const maxSubscriptionHosts = 500
+
 type Profile struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Protocol  string         `json:"protocol"`
-	Transport string         `json:"transport"`
-	Auto      bool           `json:"auto,omitempty"`
-	Address   string         `json:"-"`
-	Port      int            `json:"-"`
-	Outbound  map[string]any `json:"-"`
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Protocol    string         `json:"protocol"`
+	Transport   string         `json:"transport"`
+	Auto        bool           `json:"auto,omitempty"`
+	MemberCount int            `json:"memberCount,omitempty"`
+	Members     []Profile      `json:"-"`
+	Address     string         `json:"-"`
+	Port        int            `json:"-"`
+	Outbound    map[string]any `json:"-"`
+	duplicateOf string
 }
 
 func newProfile(name string, out map[string]any) Profile {
@@ -328,22 +333,46 @@ type subscriptionFetchResult struct {
 	err      error
 }
 
+// Preserve the original ID for the first occurrence (existing favorites).
+// Copies need distinct, repeatable IDs for selection, ping and favorites.
 func mergeSubscriptionProfiles(profileSets ...[]Profile) []Profile {
-	seen := make(map[string]struct{})
+	seen := make(map[string]int)
 	var merged []Profile
 	for _, profiles := range profileSets {
 		for _, profile := range profiles {
-			if _, exists := seen[profile.ID]; exists {
-				continue
+			key := profile.connectionID()
+			if n := seen[key]; n > 0 {
+				profile.duplicateOf = key
+				sum := sha256.Sum256([]byte(fmt.Sprintf("copy:%s:%d", key, n)))
+				profile.ID = hex.EncodeToString(sum[:12])
 			}
-			seen[profile.ID] = struct{}{}
+			seen[key]++
 			merged = append(merged, profile)
 		}
 	}
 	return merged
 }
 
-func fetchSubscriptions(ctx context.Context, addresses []string, preferCache bool, logf subscriptionLogf) ([]Profile, []subscriptionSourceStatus, int, error) {
+func (p Profile) connectionID() string {
+	if p.duplicateOf != "" {
+		return p.duplicateOf
+	}
+	return p.ID
+}
+
+func uniqueProfiles(profiles []Profile) []Profile {
+	seen := make(map[string]bool)
+	var unique []Profile
+	for _, p := range profiles {
+		if key := p.connectionID(); !seen[key] {
+			unique = append(unique, p)
+			seen[key] = true
+		}
+	}
+	return unique
+}
+
+func fetchSubscriptions(ctx context.Context, addresses []string, excludeDuplicates []bool, preferCache bool, logf subscriptionLogf) ([]Profile, []subscriptionSourceStatus, int, error) {
 	results := make([]subscriptionFetchResult, len(addresses))
 	var wait sync.WaitGroup
 	for index, address := range addresses {
@@ -362,6 +391,9 @@ func fetchSubscriptions(ctx context.Context, addresses []string, preferCache boo
 	successful := 0
 	firstError := ""
 	for _, result := range results {
+		if result.index < len(excludeDuplicates) && excludeDuplicates[result.index] {
+			result.profiles = uniqueProfiles(result.profiles)
+		}
 		status := subscriptionSourceStatus{Index: result.index, Profiles: len(result.profiles), Skipped: result.skipped, Metadata: result.metadata, Cached: result.cached}
 		if result.err != nil {
 			status.Error = result.err.Error()
@@ -397,18 +429,28 @@ func parseSubscriptionWithStats(b []byte, skippedUnsupported *int) ([]Profile, e
 		s = strings.TrimSpace(strings.TrimPrefix(string(decoded), "\ufeff"))
 	}
 	var profiles []Profile
+	endpoints := 0
+	add := func(p Profile) {
+		endpoints += max(1, p.MemberCount)
+		profiles = append(profiles, p)
+	}
 	skip := func() {
 		if skippedUnsupported != nil {
 			(*skippedUnsupported)++
 		}
 	}
 	addLink := func(link string) {
+		if endpoints > maxSubscriptionHosts {
+			return
+		}
 		profile, err := parseURI(link)
 		if err != nil {
 			skip()
 			return
 		}
-		profiles = append(profiles, profile)
+		if ip := net.ParseIP(strings.TrimSpace(profile.Address)); ip == nil || !ip.IsUnspecified() {
+			add(profile)
+		}
 	}
 	if strings.HasPrefix(s, "[") || strings.HasPrefix(s, "{") {
 		var data any
@@ -420,12 +462,17 @@ func parseSubscriptionWithStats(b []byte, skippedUnsupported *int) ([]Profile, e
 			items = []any{data}
 		}
 		for _, raw := range items {
+			if endpoints > maxSubscriptionHosts {
+				break
+			}
 			if link, ok := raw.(string); ok {
 				addLink(strings.TrimSpace(link))
 				continue
 			}
 			item, _ := raw.(map[string]any)
-			profiles = append(profiles, profilesFromXrayJSON(item, skip)...)
+			for _, p := range profilesFromXrayJSON(item, skip) {
+				add(p)
+			}
 		}
 	} else {
 		// Split at link boundaries, preserving spaces in unescaped display names.
@@ -442,30 +489,13 @@ func parseSubscriptionWithStats(b []byte, skippedUnsupported *int) ([]Profile, e
 			addLink(line[start:])
 		}
 	}
-	visible := profiles[:0]
-	for _, profile := range profiles {
-		ip := net.ParseIP(strings.TrimSpace(profile.Address))
-		if ip != nil && ip.IsUnspecified() {
-			continue
-		}
-		visible = append(visible, profile)
-	}
-	profiles = visible
 	if len(profiles) == 0 {
 		return nil, errors.New("Нет поддерживаемых серверов. Нужны Xray JSON или ссылки VLESS, VMess, Trojan, Shadowsocks, Hysteria2")
 	}
-	if len(profiles) > 500 {
+	if endpoints > maxSubscriptionHosts {
 		return nil, errors.New("В подписке больше 500 серверов")
 	}
-	seen := map[string]bool{}
-	unique := []Profile{}
-	for _, p := range profiles {
-		if !seen[p.ID] {
-			unique = append(unique, p)
-			seen[p.ID] = true
-		}
-	}
-	return unique, nil
+	return mergeSubscriptionProfiles(profiles), nil
 }
 
 var subscriptionLinkBoundary = regexp.MustCompile("[ \\t]+([A-Za-z][A-Za-z0-9+.-]*://)")
@@ -479,6 +509,7 @@ func profilesFromXrayJSON(item map[string]any, skip func()) []Profile {
 		outs = []any{item}
 	}
 	var profiles []Profile
+	var tags []string
 	attempted := false
 	for _, raw := range outs {
 		out, _ := raw.(map[string]any)
@@ -501,13 +532,22 @@ func profilesFromXrayJSON(item map[string]any, skip func()) []Profile {
 				skip()
 				continue
 			}
+			if ip := net.ParseIP(strings.TrimSpace(address)); ip != nil && ip.IsUnspecified() {
+				continue
+			}
 			profiles = append(profiles, newProfile(label, single))
+			tags = append(tags, tag)
+			if len(profiles) > maxSubscriptionHosts {
+				return profiles
+			}
 		}
 	}
 	if !attempted {
 		skip()
 	}
-	return profiles
+	routing, _ := item["routing"].(map[string]any)
+	balancers, _ := routing["balancers"].([]any)
+	return groupXrayOutbounds(name, profiles, tags, balancers, skip)
 }
 
 // Xray requires one endpoint per outbound, including in legacy arrays.
@@ -748,12 +788,13 @@ func makeConfigWithOptions(p Profile, dnsID string, customServers []string, frag
 }
 
 type routingOptions struct {
-	UseBackupProbe bool
-	Network        networkOptions
-	Managed        bool
-	Mode           string
-	DirectDomains  []string
-	IPRules        []string
+	UseBackupProbe  bool
+	BalanceStrategy string
+	Network         networkOptions
+	Managed         bool
+	Mode            string
+	DirectDomains   []string
+	IPRules         []string
 	// Processes are executable names (without .exe) matched by Xray's
 	// process rule; written as app:steam.exe in the rule list.
 	Processes []string
@@ -1125,6 +1166,10 @@ func makeAutoConfigWithRoutingAndDoH(profiles []Profile, dnsID string, customSer
 	}
 	config := runtimeConfigWithRouting(outbounds, dns, outboundInterface, routing)
 	fallbackTag := "auto-" + profiles[0].ID
+	strategy := routing.BalanceStrategy
+	if strategy == "" {
+		strategy = "leastping"
+	}
 	probeURL := primaryCheckURL
 	if routing.UseBackupProbe {
 		probeURL = backupCheckURL
@@ -1155,7 +1200,7 @@ func makeAutoConfigWithRoutingAndDoH(profiles []Profile, dnsID string, customSer
 			"tag":         "shadow-auto",
 			"selector":    []string{"auto-"},
 			"fallbackTag": fallbackTag,
-			"strategy":    map[string]any{"type": "leastping"},
+			"strategy":    map[string]any{"type": strategy},
 		}},
 	}
 	attachGeoDataConfig(config, routing)

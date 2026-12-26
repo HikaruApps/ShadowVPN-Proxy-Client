@@ -90,12 +90,12 @@ func TestBadSubscriptions(t *testing.T) {
 }
 func TestDuplicateProfiles(t *testing.T) {
 	ps, e := parseSubscription([]byte(sample + "\n" + sample))
-	if e != nil || len(ps) != 1 {
-		t.Fatal("deduplication", e)
+	if e != nil || len(ps) != 2 || ps[0].ID == ps[1].ID || len(uniqueProfiles(ps)) != 1 {
+		t.Fatal("copies must remain individually selectable by default", e)
 	}
 }
 
-func TestMergeSubscriptionProfilesPreservesOrderAndRemovesDuplicates(t *testing.T) {
+func TestMergeSubscriptionProfilesPreservesOrderAndCopies(t *testing.T) {
 	first, err := parseSubscription([]byte(sample))
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +105,7 @@ func TestMergeSubscriptionProfilesPreservesOrderAndRemovesDuplicates(t *testing.
 		t.Fatal(err)
 	}
 	merged := mergeSubscriptionProfiles(first, []Profile{first[0], secondProfile})
-	if len(merged) != 2 || merged[0].ID != first[0].ID || merged[1].ID != secondProfile.ID {
+	if len(merged) != 3 || merged[0].ID != first[0].ID || merged[1].ID == first[0].ID || merged[2].ID != secondProfile.ID {
 		t.Fatalf("unexpected merged profiles: %#v", merged)
 	}
 }

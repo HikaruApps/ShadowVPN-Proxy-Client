@@ -134,6 +134,7 @@ async fn vpn_import(
 #[tauri::command]
 async fn vpn_import_many(
     urls: Vec<String>,
+    exclude_duplicates: Option<Vec<bool>>,
     reason: Option<String>,
     service: State<'_, Service>,
 ) -> Result<Value, String> {
@@ -154,7 +155,16 @@ async fn vpn_import_many(
         Some("cache") => "cache",
         _ => "manual",
     };
-    call(&service, "importMany", json!({"urls":urls,"reason":reason})).await
+    let filters = exclude_duplicates.unwrap_or_default();
+    if !filters.is_empty() && filters.len() != urls.len() {
+        return Err("Проверьте настройки подписок".into());
+    }
+    call(
+        &service,
+        "importMany",
+        json!({"urls":urls,"reason":reason,"excludeDuplicates":filters}),
+    )
+    .await
 }
 #[tauri::command]
 fn vpn_open_url(url: String) -> Result<(), String> {
@@ -556,6 +566,40 @@ fn request_restart(app: tauri::AppHandle) {
     request_shutdown(app, true);
 }
 
+// Tauri reads only the first ICO frame (16px). Supply native raster sizes
+// for the tray and title bar instead of upscaling that frame at high DPI.
+fn small_icon(scale: f64) -> tauri::image::Image<'static> {
+    match (16.0 * scale).round() as u32 {
+        0..=16 => tauri::include_image!("icons/16x16.png"),
+        17..=20 => tauri::include_image!("icons/20x20.png"),
+        21..=24 => tauri::include_image!("icons/24x24.png"),
+        25..=32 => tauri::include_image!("icons/32x32.png"),
+        _ => tauri::include_image!("icons/64x64.png"),
+    }
+}
+
+#[cfg(windows)]
+fn set_taskbar_icon(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::{
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{LoadIconW, SendMessageW, ICON_BIG, WM_SETICON},
+    };
+    let Ok(hwnd) = window.hwnd() else { return };
+    // Tauri/tao set ICON_SMALL only. LoadIconW selects the system large
+    // size from tauri-build's multi-resolution resource (ID 32512).
+    // SAFETY: the live window and the shared icon belong to this process.
+    // LoadIconW keeps the resource alive until the module unloads.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if !module.is_null() {
+            let icon = LoadIconW(module, 32512usize as *const u16);
+            if !icon.is_null() {
+                SendMessageW(hwnd.0, WM_SETICON, ICON_BIG as usize, icon as isize);
+            }
+        }
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -589,7 +633,7 @@ fn main() {
                     &quit_item,
                 ],
             )?;
-            let mut tray_builder = TrayIconBuilder::new()
+            let tray_builder = TrayIconBuilder::new()
                 .tooltip("ShadowVPN")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
@@ -615,10 +659,13 @@ fn main() {
                         show_main_window(tray.app_handle());
                     }
                 });
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+            let tray_scale = app.primary_monitor()?.map_or(1.0, |m| m.scale_factor());
+            tray_builder.icon(small_icon(tray_scale)).build(app)?;
+            if let Some(window) = app.get_webview_window("main") {
+                window.set_icon(small_icon(window.scale_factor()?))?;
+                #[cfg(windows)]
+                set_taskbar_icon(&window);
             }
-            tray_builder.build(app)?;
             if std::env::args().any(|argument| argument == "--hidden") {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
@@ -708,6 +755,9 @@ fn main() {
             vpn_clear_logs
         ])
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+                let _ = window.set_icon(small_icon(*scale_factor));
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 if !app.state::<Closing>().finished.load(Ordering::Acquire) {

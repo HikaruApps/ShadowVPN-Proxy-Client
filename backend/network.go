@@ -151,7 +151,7 @@ func (w *worker) checkRoute(raw string) (map[string]any, error) {
 	name := ""
 	if tag != "direct" {
 		name = w.currentActiveProfile().Name
-		for _, profile := range w.profiles {
+		for _, profile := range w.pool {
 			if tag == "auto-"+profile.ID {
 				name = profile.Name
 				break

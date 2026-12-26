@@ -51,7 +51,7 @@
     const id = String(value.id || "");
     const url = String(value.url || "").trim();
     if (!/^sub-[0-9a-z-]{8,}$/i.test(id) || !validURL(url)) return null;
-    return { id, url, ...cleanMetadata(value) };
+    return { id, url, excludeDuplicates: value.excludeDuplicates === true, ...cleanMetadata(value) };
   }
 
   function normalizeState(value) {
@@ -84,7 +84,7 @@
     try {
       const legacyURL = String(storage.getItem(legacyStorageKey) || "").trim();
       if (validURL(legacyURL)) {
-        const item = { id: makeId([]), url: legacyURL };
+        const item = { id: makeId([]), url: legacyURL, excludeDuplicates: false };
         return { items: [item], selectedId: item.id, activeId: "" };
       }
     } catch { /* Return an empty state when storage is unavailable. */ }
@@ -101,24 +101,24 @@
     return state;
   }
 
-  function addItem(state, url) {
+  function addItem(state, url, excludeDuplicates = false) {
     const normalized = normalizeState(state);
     const cleanURL = String(url || "").trim();
     if (!validURL(cleanURL)) return { state: normalized, error: "Введите корректную HTTPS-ссылку" };
     if (normalized.items.some(item => item.url === cleanURL)) return { state: normalized, error: "Эта подписка уже добавлена" };
     if (normalized.items.length >= maxSubscriptions) return { state: normalized, error: `Можно добавить не больше ${maxSubscriptions} подписок` };
-    const item = { id: makeId(normalized.items), url: cleanURL };
+    const item = { id: makeId(normalized.items), url: cleanURL, excludeDuplicates: excludeDuplicates === true };
     return { state: { items: [...normalized.items, item], selectedId: item.id, activeId: normalized.activeId }, item, error: "" };
   }
 
-  function updateItem(state, id, url) {
+  function updateItem(state, id, url, excludeDuplicates) {
     const normalized = normalizeState(state);
     const cleanURL = String(url || "").trim();
     if (!validURL(cleanURL)) return { state: normalized, error: "Введите корректную HTTPS-ссылку" };
     if (normalized.items.some(item => item.id !== id && item.url === cleanURL)) return { state: normalized, error: "Эта подписка уже добавлена" };
     if (!normalized.items.some(item => item.id === id)) return { state: normalized, error: "Подписка не найдена" };
     return {
-      state: { items: normalized.items.map(item => item.id === id ? { ...item, url: cleanURL } : item), selectedId: id, activeId: normalized.activeId },
+      state: { items: normalized.items.map(item => item.id === id ? { ...item, url: cleanURL, excludeDuplicates: excludeDuplicates ?? item.excludeDuplicates } : item), selectedId: id, activeId: normalized.activeId },
       error: "",
     };
   }

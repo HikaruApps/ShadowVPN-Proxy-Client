@@ -76,7 +76,11 @@ func withoutRussianProfiles(profiles []Profile) []Profile {
 
 func profilesForRenderer(profiles []Profile) []Profile {
 	result := make([]Profile, 0, len(profiles)+2)
-	result = append(result, autoProfile(), autoNoRUProfile())
+	for _, group := range []Profile{autoProfile(), autoNoRUProfile()} {
+		peers, _ := connectionCandidates(profiles, group.ID, nil)
+		group.MemberCount = len(peers)
+		result = append(result, group)
+	}
 	return append(result, profiles...)
 }
 
@@ -109,18 +113,35 @@ func pingProfilesWithAutoMethod(parent context.Context, profiles []Profile, meth
 }
 
 func pingProfilesWithAutoMethodOptions(parent context.Context, profiles []Profile, method string, options pingOptions) []PingResult {
-	results := pingProfilesWithMethodOptions(parent, profiles, method, options)
-	auto := PingResult{ID: autoProfileID}
-	if _, best, ok := fastestProfile(profiles, results); ok {
-		auto.Available = true
-		auto.LatencyMS = best.LatencyMS
+	// Probe a shared outbound once, then map it to its visible aliases and
+	// compute each subscription balancer's best latency from its own members.
+	peers, _ := connectionCandidates(profiles, autoProfileID, nil)
+	byID := make(map[string]PingResult, len(peers))
+	for _, sample := range pingProfilesWithMethodOptions(parent, peers, method, options) {
+		byID[sample.ID] = sample
 	}
-	autoNoRU := PingResult{ID: autoNoRUProfileID}
-	if _, best, ok := fastestProfile(withoutRussianProfiles(profiles), results); ok {
-		autoNoRU.Available = true
-		autoNoRU.LatencyMS = best.LatencyMS
+	best := func(id string, members []Profile) PingResult {
+		result := PingResult{ID: id}
+		for _, member := range members {
+			sample := byID[member.connectionID()]
+			if sample.Available && (!result.Available || sample.LatencyMS < result.LatencyMS) {
+				result.Available, result.LatencyMS = true, sample.LatencyMS
+			}
+		}
+		return result
 	}
-	return append([]PingResult{auto, autoNoRU}, results...)
+	noRU, _ := connectionCandidates(profiles, autoNoRUProfileID, nil)
+	results := []PingResult{best(autoProfileID, peers), best(autoNoRUProfileID, noRU)}
+	for _, p := range profiles {
+		if len(p.Members) > 0 {
+			results = append(results, best(p.ID, p.Members))
+		} else {
+			sample := byID[p.connectionID()]
+			sample.ID = p.ID
+			results = append(results, sample)
+		}
+	}
+	return results
 }
 
 // prepareAutoProfiles puts the fastest reachable profile first, then resolves

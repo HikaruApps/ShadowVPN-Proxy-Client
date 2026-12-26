@@ -44,7 +44,7 @@
   }
   window.vpnApi = Object.freeze({
     importSubscription: (url, reason = 'manual') => call('vpn_import', { url, reason }),
-    importSubscriptions: (urls, reason = 'manual') => call('vpn_import_many', { urls, reason }),
+    importSubscriptions: (urls, reason = 'manual', excludeDuplicates = []) => call('vpn_import_many', { urls, reason, excludeDuplicates }),
     openExternalURL: url => call('vpn_open_url', { url }),
     connect: (profileId, dns = 'cloudflare', dnsServers = [], fragmentation = false, killSwitch = false, autoProfileIds = [], routeMode = 'full', directDomains = [], geoIpUrl = '', geoSiteUrl = '', dnsDoh = '', connectionMode = 'tun', autoReconnect = true, network = {}) => call('vpn_connect', { profileId, dns, dnsServers, fragmentation, killSwitch, autoProfileIds, routeMode, directDomains, geoIpUrl, geoSiteUrl, dnsDoh, replaceCurrent: false, connectionMode, autoReconnect, network }),
     switchServer: (profileId, dns = 'cloudflare', dnsServers = [], fragmentation = false, killSwitch = false, autoProfileIds = [], routeMode = 'full', directDomains = [], geoIpUrl = '', geoSiteUrl = '', dnsDoh = '', connectionMode = 'tun', autoReconnect = true, network = {}) => call('vpn_connect', { profileId, dns, dnsServers, fragmentation, killSwitch, autoProfileIds, routeMode, directDomains, geoIpUrl, geoSiteUrl, dnsDoh, replaceCurrent: true, connectionMode, autoReconnect, network }),

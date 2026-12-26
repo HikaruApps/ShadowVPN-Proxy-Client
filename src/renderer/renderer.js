@@ -96,6 +96,7 @@ const subscriptionScopeOverview = document.getElementById("subscriptionScopeOver
 const subscriptionEditorTitle = document.getElementById("subscriptionEditorTitle");
 const subscriptionEditorHint = document.getElementById("subscriptionEditorHint");
 const managedSubscriptionUrl = document.getElementById("managedSubscriptionUrl");
+const excludeDuplicates = document.getElementById("excludeDuplicates");
 const managedSubscriptionError = document.getElementById("managedSubscriptionError");
 const subscriptionMetadata = document.getElementById("subscriptionMetadata");
 const subscriptionSupportBtn = document.getElementById("subscriptionSupportBtn");
@@ -359,7 +360,7 @@ function renderServerList() {
     const icon = document.createElement("div");
     icon.className = "server-icon";
     icon.setAttribute("aria-hidden", "true");
-    if (profile.auto) {
+    if (profile.auto || profile.memberCount) {
       icon.classList.add("auto-icon");
       icon.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M3 18h3c2 0 3-2 4-3m4-6c1-2 2-3 4-3h3m-3-3 3 3-3 3"/></svg>';
     } else if (display.flagCode) {
@@ -380,10 +381,13 @@ function renderServerList() {
     const name = document.createElement("span"); name.className = "server-name"; name.textContent = display.name;
     const meta = document.createElement("span"); meta.className = "server-meta";
     name.title = display.name;
-    meta.textContent = profile.auto
-      ? [activeAutoGroup?.name || "По задержке", autoCandidates.length + " " + serverNoun[serverCountLabel.select(autoCandidates.length)]].join(" · ")
-      : [profile.protocol === "hysteria" ? "Hysteria2" : profile.protocol.toUpperCase(),
-         profile.protocol === "hysteria" ? "" : profile.transport.toUpperCase()].filter(Boolean).join(" · ");
+    if (profile.auto || profile.memberCount) {
+      const count = activeAutoGroup ? autoCandidates.length : (profile.memberCount ?? autoCandidates.length);
+      const strategy = profile.auto ? activeAutoGroup?.name || "По задержке" : xrayStrategyLabel(profile.transport);
+      meta.textContent = `${strategy} · ${count} ${serverNoun[serverCountLabel.select(count)]}`;
+    } else {
+      meta.textContent = profile.protocol === "hysteria" ? "Hysteria2" : `${profile.protocol.toUpperCase()} · ${profile.transport.toUpperCase()}`;
+    }
     const ping = document.createElement("span");
     paintPing(ping, profile.id, false);
     text.append(name, meta);
@@ -1223,7 +1227,7 @@ function renderGroupHosts(group) {
     const name = document.createElement("strong");
     name.textContent = `${display.flag ? `${display.flag} ` : ""}${display.name}`;
     const meta = document.createElement("small");
-    meta.textContent = `${profile.protocol.toUpperCase()} / ${profile.transport.toUpperCase()}`;
+    meta.textContent = profile.memberCount ? xrayStrategyLabel(profile.transport) : `${profile.protocol.toUpperCase()} / ${profile.transport.toUpperCase()}`;
     copy.append(name, meta);
     label.append(checkbox, copy);
     checkbox.addEventListener("change", () => {
@@ -1297,6 +1301,10 @@ function isRussianRendererProfile(profile) {
   return String(display.name || "").normalize("NFKC").toLocaleLowerCase("ru-RU")
     .split(/[^\p{L}]+/u)
     .some(part => ["ru", "rus", "russia", "россия", "рф"].includes(part));
+}
+
+function xrayStrategyLabel(strategy) {
+  return { leastping: "По задержке", leastload: "По нагрузке", random: "Случайный выбор", roundrobin: "По очереди" }[strategy] || "Автовыбор";
 }
 
 function autoProfilesFor(autoId) {
@@ -1479,7 +1487,7 @@ async function runPingTest() {
     if (profiles !== serverProfiles || requestBusy) return;
     if (!reply.ok) throw new Error(reply.error);
     for (const result of reply.result) pingResults.set(result.id, result);
-    refreshAutoPingForGroup();
+    if (groupStore.activeGroup(groupState)) refreshAutoPingForGroup();
 
     const realResults = reply.result.filter(result => ![AUTO_PROFILE_ID, AUTO_NO_RU_PROFILE_ID].includes(result.id));
     const available = realResults.filter(result => result.available).length;
@@ -1668,7 +1676,8 @@ function applyImportedProfiles(imported, previousSelection = selectedGroupId) {
 async function requestSubscriptionList(state, trigger) {
   const urls = state.items.map(item => item.url);
   if (!urls.length) throw new Error("Сначала добавьте подписку");
-  const reply = await window.vpnApi.importSubscriptions(urls, trigger);
+  const filters = state.items.map(item => item.excludeDuplicates === true);
+  const reply = await window.vpnApi.importSubscriptions(urls, trigger, filters);
   if (!reply.ok) throw new Error(reply.error);
   return normalizeImportResult(reply.result);
 }
@@ -1867,6 +1876,7 @@ function renderSubscriptionManager() {
     ? (edited.id === subscriptionState.activeId ? "В списке серверов показана только эта подписка" : "Серверы этой подписки входят в общий список")
     : "Добавьте HTTPS-ссылку";
   managedSubscriptionUrl.value = edited?.url || "";
+  excludeDuplicates.checked = edited?.excludeDuplicates === true;
   managedSubscriptionUrl.removeAttribute("aria-invalid");
   managedSubscriptionError.textContent = "";
   const hasMetadata = Boolean(edited?.supportUrl || edited?.dnsDoh);
@@ -1901,6 +1911,7 @@ async function closeSubscriptions() {
 
 function setSubscriptionEditorBusy(busy) {
   managedSubscriptionUrl.disabled = busy;
+  excludeDuplicates.disabled = busy;
   saveSubscriptionBtn.disabled = busy;
   removeSubscriptionBtn.disabled = busy;
   addSubscriptionBtn.disabled = busy || subscriptionState.items.length >= subscriptionStore.maxSubscriptions;
@@ -1948,8 +1959,8 @@ async function saveManagedSubscription() {
   const value = managedSubscriptionUrl.value.trim();
   const edited = currentEditedSubscription();
   const changed = edited
-    ? subscriptionStore.updateItem(subscriptionState, edited.id, value)
-    : subscriptionStore.addItem(subscriptionState, value);
+    ? subscriptionStore.updateItem(subscriptionState, edited.id, value, excludeDuplicates.checked)
+    : subscriptionStore.addItem(subscriptionState, value, excludeDuplicates.checked);
   if (changed.error) {
     managedSubscriptionError.textContent = changed.error;
     managedSubscriptionUrl.setAttribute("aria-invalid", "true");

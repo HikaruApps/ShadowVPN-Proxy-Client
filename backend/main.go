@@ -25,29 +25,30 @@ import (
 )
 
 type request struct {
-	Network        networkOptions `json:"network"`
-	ID             int            `json:"id"`
-	Method         string         `json:"method"`
-	URL            string         `json:"url"`
-	URLs           []string       `json:"urls"`
-	Reason         string         `json:"reason"`
-	ProfileID      string         `json:"profileId"`
-	DNS            string         `json:"dns"`
-	DNSServers     []string       `json:"dnsServers"`
-	DNSDoH         string         `json:"dnsDoh"`
-	Fragment       bool           `json:"fragmentation"`
-	KillSwitch     bool           `json:"killSwitch"`
-	AutoProfileIDs []string       `json:"autoProfileIds"`
-	Masked         bool           `json:"masked"`
-	PingRun        uint32         `json:"pingRun"`
-	PingMethod     string         `json:"pingMethod"`
-	RouteMode      string         `json:"routeMode"`
-	DirectDomains  []string       `json:"directDomains"`
-	GeoIPURL       string         `json:"geoIpUrl"`
-	GeoSiteURL     string         `json:"geoSiteUrl"`
-	ConnectionMode string         `json:"connectionMode"`
-	AutoReconnect  bool           `json:"autoReconnect"`
-	Data           string         `json:"data"`
+	Network           networkOptions `json:"network"`
+	ID                int            `json:"id"`
+	Method            string         `json:"method"`
+	URL               string         `json:"url"`
+	URLs              []string       `json:"urls"`
+	ExcludeDuplicates []bool         `json:"excludeDuplicates"`
+	Reason            string         `json:"reason"`
+	ProfileID         string         `json:"profileId"`
+	DNS               string         `json:"dns"`
+	DNSServers        []string       `json:"dnsServers"`
+	DNSDoH            string         `json:"dnsDoh"`
+	Fragment          bool           `json:"fragmentation"`
+	KillSwitch        bool           `json:"killSwitch"`
+	AutoProfileIDs    []string       `json:"autoProfileIds"`
+	Masked            bool           `json:"masked"`
+	PingRun           uint32         `json:"pingRun"`
+	PingMethod        string         `json:"pingMethod"`
+	RouteMode         string         `json:"routeMode"`
+	DirectDomains     []string       `json:"directDomains"`
+	GeoIPURL          string         `json:"geoIpUrl"`
+	GeoSiteURL        string         `json:"geoSiteUrl"`
+	ConnectionMode    string         `json:"connectionMode"`
+	AutoReconnect     bool           `json:"autoReconnect"`
+	Data              string         `json:"data"`
 }
 
 type connectionInfo struct {
@@ -347,20 +348,23 @@ func (w *worker) connectAttempt(ctx, parent context.Context, r request) error {
 		w.clearActiveProfile()
 	}
 	var selected *Profile
-	isAuto := isAutoProfileID(id)
+	candidates, strategy := connectionCandidates(w.profiles, id, autoProfileIDs)
+	isAuto := strategy != ""
+	routing.BalanceStrategy = strategy
 	var autoProfiles []Profile
 	var allowedEndpoints []proxyEndpoint
-	profiles := w.profiles
 	// While WFP blocks the physical network the OS resolver is unavailable.
 	// Retry only peers already prepared and authorized for this session.
 	if !switching && w.killSwitch != nil && len(w.guardProfiles) > 0 {
-		profiles = w.guardProfiles
+		allowed := make([]string, 0, len(candidates))
+		for _, p := range candidates {
+			allowed = append(allowed, p.ID)
+		}
+		if len(allowed) > 0 {
+			candidates = profilesByID(w.guardProfiles, allowed)
+		}
 	}
 	if isAuto {
-		candidates := profilesByID(profiles, autoProfileIDs)
-		if id == autoNoRUProfileID {
-			candidates = withoutRussianProfiles(candidates)
-		}
 		if len(autoProfileIDs) > 0 && len(candidates) == 0 {
 			w.logf("auto group rejected: none of requested profiles exist requested=%d", len(autoProfileIDs))
 			return errors.New("В выбранном Auto не осталось подходящих серверов из текущей подписки")
@@ -398,13 +402,8 @@ func (w *worker) connectAttempt(ctx, parent context.Context, r request) error {
 		routing.UseBackupProbe = best.backupProbe
 		w.logf("auto selection completed profile_id=%s name=%q latency_ms=%d", selected.ID, selected.Name, best.LatencyMS)
 		w.logf("continuous auto monitor prepared candidates=%d interval=%s", len(autoProfiles), autoProbeInterval)
-	} else {
-		for i := range profiles {
-			if profiles[i].ID == id {
-				selected = &profiles[i]
-				break
-			}
-		}
+	} else if len(candidates) != 0 {
+		selected = &candidates[0]
 	}
 	if selected == nil {
 		w.logf("connect rejected: profile not found")
@@ -635,7 +634,17 @@ func (w *worker) connectAttempt(ctx, parent context.Context, r request) error {
 		w.proxyRestore = restore
 		w.logf("system proxy enabled http=127.0.0.1:%d socks=127.0.0.1:%d", localHTTPPort, localSocksPort)
 	}
-	w.setActiveProfile(*selected)
+	if isAuto && strategy != "leastping" {
+		// Per-connection strategies have no single active peer.
+		for _, group := range w.profiles {
+			if group.ID == id {
+				w.setActiveProfile(group)
+				break
+			}
+		}
+	} else {
+		w.setActiveProfile(*selected)
+	}
 	w.setState("connected")
 	w.pool = autoProfiles
 	if killSwitch {
@@ -646,7 +655,7 @@ func (w *worker) connectAttempt(ctx, parent context.Context, r request) error {
 	}
 	w.recent = rememberCandidate(w.recent, selected.ID)
 	w.startTrafficMonitor(parent, instance, routing.inboundTags())
-	if isAuto {
+	if strategy == "leastping" {
 		w.logf("continuous auto fallback active candidates=%d interval=%s", len(autoProfiles), autoProbeInterval)
 		w.startAutoMonitor(parent, instance, autoProfiles, *selected)
 	}
@@ -836,7 +845,7 @@ func runWorker(parent context.Context, input, output *os.File, diag *log.Logger)
 					var ps []Profile
 					var sources []subscriptionSourceStatus
 					var skipped int
-					ps, sources, skipped, err = fetchSubscriptions(ctx, r.URLs, trigger == "cache", w.logf)
+					ps, sources, skipped, err = fetchSubscriptions(ctx, r.URLs, r.ExcludeDuplicates, trigger == "cache", w.logf)
 					if err == nil {
 						w.profiles = ps
 						result = map[string]any{"profiles": profilesForRenderer(ps), "skipped": skipped, "sources": sources}

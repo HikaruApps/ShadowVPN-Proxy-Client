@@ -466,6 +466,11 @@
             <label for="managedSubscriptionUrl">Ссылка на подписку</label>
             <input id="managedSubscriptionUrl" type="url" placeholder="https://cloud.example.com/…" autocomplete="off" spellcheck="false" aria-describedby="managedSubscriptionError" />
             <p class="subscription-editor-error" id="managedSubscriptionError" role="alert"></p>
+            <label class="setting-toggle duplicate-setting" for="excludeDuplicates">
+              <span class="setting-copy"><strong>Исключить повторяющиеся хосты</strong><small>Если параметры подключения совпадают, оставить первый хост</small></span>
+              <input class="sr-only" id="excludeDuplicates" type="checkbox" />
+              <span class="toggle-track" aria-hidden="true"><span></span></span>
+            </label>
             <div class="subscription-metadata" id="subscriptionMetadata" hidden>
               <button id="subscriptionSupportBtn" type="button" hidden>Открыть поддержку</button>
               <span id="subscriptionDohInfo" hidden></span>

@@ -71,7 +71,8 @@ vm.runInNewContext(fs.readFileSync('src/renderer/tauri-bridge.js', 'utf8'), { wi
   assert.equal(calls.at(-1)[0], 'vpn_connect'); assert.equal(calls.at(-1)[1].replaceCurrent, true);
   assert.equal((await window.vpnApi.importSubscription('https://example.com', 'automatic')).error, 'Import failed');
   assert.equal(calls.at(-1)[1].reason, 'automatic');
-  await window.vpnApi.importSubscriptions(['https://one.example', 'https://two.example'], 'startup');
+  await window.vpnApi.importSubscriptions(['https://one.example', 'https://two.example'], 'startup', [true, false]);
+  assert.deepEqual([...calls.at(-1)[1].excludeDuplicates], [true, false]);
   assert.equal(calls.at(-1)[0], 'vpn_import_many');
   assert.deepEqual([...calls.at(-1)[1].urls], ['https://one.example', 'https://two.example']);
   assert.equal(calls.at(-1)[1].reason, 'startup');

@@ -78,3 +78,11 @@ store.useStorage(vault);
 store.writeState(store.addItem(store.readState(), 'https://vault.example/sub').state);
 assert.equal(JSON.parse(vault.getItem(store.storageKey)).items[0].url, 'https://vault.example/sub');
 
+
+assert.equal(store.readState(previousVersion).items[0].excludeDuplicates, false);
+const pair = store.addItem(store.readState(), 'https://copy.example/sub', true).state;
+const saved = store.writeState(store.updateMetadata(pair, pair.items[1].id, {title:'Updated'}));
+assert.deepEqual([...store.activeItems(saved)].map(item => item.excludeDuplicates), [false, true]);
+assert.equal(store.readState().items[1].excludeDuplicates, true);
+const edited = store.updateItem(saved, saved.items[1].id, saved.items[1].url, false);
+assert.equal(edited.state.items[1].excludeDuplicates, false);

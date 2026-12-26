@@ -526,10 +526,12 @@ body {
 .subscription-editor-heading strong { color: #e4e4e4; font-size: 15px; font-weight: 620; }
 .subscription-editor-heading small { color: #666; font-size: 10px; }
 .subscription-editor label { margin: 0 2px 8px; color: #777; font-size: 10px; }
-.subscription-editor input { width: 100%; height: 44px; padding: 0 13px; border: 1px solid #2c2c2c; border-radius: 11px; outline: none; background: #111; color: #e5e5e5; font: 11px/1.2 "Cascadia Code", "SFMono-Regular", Consolas, monospace; user-select: text; }
-.subscription-editor input:focus { border-color: #5a5a5a; box-shadow: 0 0 0 3px rgba(255,255,255,.035); }
+.subscription-editor input[type="url"] { width: 100%; height: 44px; padding: 0 13px; border: 1px solid #2c2c2c; border-radius: 11px; outline: none; background: #111; color: #e5e5e5; font: 11px/1.2 "Cascadia Code", "SFMono-Regular", Consolas, monospace; user-select: text; }
+.subscription-editor input[type="url"]:focus { border-color: #5a5a5a; box-shadow: 0 0 0 3px rgba(255,255,255,.035); }
 .subscription-editor input[aria-invalid="true"] { border-color: #794949; }
+.subscription-editor .duplicate-setting { display: flex; gap: 14px; align-items: center; justify-content: space-between; padding: 10px 0; }
 .subscription-editor-error { min-height: 28px; padding: 7px 2px 0; color: #d88989; font-size: 10px; line-height: 1.4; }
+.subscription-editor-error:empty { min-height: 10px; }
 .subscription-metadata { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 32px; }
 .subscription-metadata[hidden] { display: none; }
 .subscription-metadata button, .subscription-metadata span { min-height: 30px; display: inline-flex; align-items: center; padding: 0 10px; border: 1px solid #2b2b2b; border-radius: 9px; background: #121212; color: #999; font: inherit; font-size: 9.5px; }
@@ -585,6 +587,12 @@ body {
 .group-delete { padding: 8px 11px; border: 1px solid #422b2b; border-radius: 9px; background: #171111; color: #c98585; font: inherit; font-size: 10.5px; cursor: pointer; }
 .group-delete:hover { border-color: #694040; background: #211515; }
 .groups-note { padding: 10px 18px 12px; border-top: 1px solid #1d1d1d; color: #555; font-size: 9.5px; }
+
+@media (max-height: 520px) {
+  .subscription-editor { padding: 14px 20px; }
+  .subscription-editor-heading { margin-bottom: 14px; }
+  .subscription-editor-actions { padding-top: 8px; }
+}
 
 @media (max-width: 680px) {
   .groups-layout { grid-template-columns: 155px minmax(0, 1fr); }
@@ -657,7 +665,7 @@ body {
 .mode-switch input:checked + span { background: #333; color: #fff; }
 .mode-switch input:focus-visible + span { outline: 2px solid #aaa; }
 .mode-switch input:disabled + span { opacity: .65; cursor: default; }
-.setting-card[for="killSwitchToggle"] small, .mode-card .setting-copy small { white-space: normal; color: #aaa; }
+.setting-card[for="killSwitchToggle"] small, .mode-card .setting-copy small, .duplicate-setting .setting-copy small { white-space: normal; color: #aaa; }
 
 .setting-copy { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .setting-copy strong { color: #e6e6e6; font-size: 13px; font-weight: 600; }
