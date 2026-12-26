@@ -1,0 +1,56 @@
+name: Windows checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CGO_ENABLED: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Test renderer
+        shell: pwsh
+        run: |
+          foreach ($test in Get-ChildItem scripts/test-*.cjs) {
+            node $test.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test Windows core
+        working-directory: backend
+        run: go test -count=1 -mod=readonly -timeout 3m ./...
+      - name: Build core
+        working-directory: backend
+        run: go build -mod=readonly -o ../bin/shadowvpn-core.exe .
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Test Rust bridge
+        working-directory: src-tauri
+        run: cargo test --locked --no-default-features --lib
+      - name: Build desktop
+        working-directory: src-tauri
+        run: cargo build --locked
+      - name: Build unprivileged desktop
+        working-directory: src-tauri
+        run: cargo build --locked --features service-client
