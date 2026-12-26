@@ -9,3 +9,5 @@ func enableSystemProxy(int, int, bool) (func() error, error) {
 }
 
 func restoreSystemProxy() error { return nil }
+
+func currentProxySettings() (savedProxy, error) { return savedProxy{}, errors.New("Windows required") }

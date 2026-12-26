@@ -297,7 +297,8 @@ const STATUS_LABEL = {
 // One-shot render hints: cards slide in after a new list, sort or category;
 // pings that just came back land with a small overshoot.
 let revealNextRender = false;
-let arrivedPingIds = new Set();
+let pingRun = 0;
+let pingStopping = false;
 
 let pingBusy = false;
 function paintPing(ping, id, arrived) {
@@ -323,14 +324,11 @@ function refreshPingRows() {
   for (const row of serverList.querySelectorAll(".server-card")) {
     paintPing(row.querySelector(".server-ping"), row.dataset.groupId, !pingBusy);
   }
-  arrivedPingIds.clear();
 }
 
 function renderServerList() {
   const reveal = revealNextRender && !reducedMotion();
-  const arrived = arrivedPingIds;
   revealNextRender = false;
-  arrivedPingIds = new Set();
   serverList.replaceChildren();
   const visibleProfiles = filterServerProfiles(serverProfiles, selectedCategory, favorites);
   updateSelectionNote();
@@ -387,7 +385,7 @@ function renderServerList() {
       : [profile.protocol === "hysteria" ? "Hysteria2" : profile.protocol.toUpperCase(),
          profile.protocol === "hysteria" ? "" : profile.transport.toUpperCase()].filter(Boolean).join(" · ");
     const ping = document.createElement("span");
-    paintPing(ping, profile.id, arrived.has(profile.id));
+    paintPing(ping, profile.id, false);
     text.append(name, meta);
     select.append(icon, text, ping);
     card.append(select);
@@ -767,7 +765,7 @@ function updatePingButton() {
     || currentState === "connecting"
     || currentState === "disconnecting"
     || (currentState === "disconnected" && !selectedGroupId);
-  pingBtn.disabled = requestBusy || !["disconnected", "connected"].includes(currentState) || serverProfiles.length === 0 || pingBusy;
+  pingBtn.disabled = requestBusy || !["disconnected", "connected"].includes(currentState) || serverProfiles.length === 0 || pingStopping;
   syncSubscriptionBtn.disabled = requestBusy || currentState !== "disconnected";
   manageSubscriptionsBtn.disabled = requestBusy || currentState !== "disconnected";
   groupsMenuItem.disabled = requestBusy || currentState !== "disconnected";
@@ -1436,10 +1434,40 @@ async function changeConnection(action = "toggle") {
 
 powerBtn.addEventListener("click", () => void changeConnection("toggle"));
 
+function receivePingBatch({ run, samples }) {
+  if (run !== pingRun || !pingBusy || pingStopping || requestBusy || !Array.isArray(samples)) return;
+  const changed = new Set();
+  for (const result of samples) {
+    if (pingResults.get(result.id) !== "pending") continue;
+    pingResults.set(result.id, result);
+    changed.add(result.id);
+  }
+  if (!changed.size) return;
+  for (const row of serverList.querySelectorAll(".server-card")) {
+    const id = row.dataset.groupId;
+    if (changed.has(id)) paintPing(row.querySelector(".server-ping"), id, true);
+  }
+}
+
 async function runPingTest() {
+  if (pingBusy && !pingStopping) {
+    const run = pingRun;
+    pingStopping = true;
+    updatePingButton();
+    const reply = await window.vpnApi.stopPing(run);
+    if (!reply.ok && pingBusy && pingRun === run) {
+      pingStopping = false;
+      statusText.textContent = reply.error;
+      updatePingButton();
+    }
+    return;
+  }
   if (pingBusy || requestBusy || !["disconnected", "connected"].includes(currentState) || serverProfiles.length === 0) return;
   pingBusy = true;
+  pingRun = (pingRun + 1) >>> 0 || 1;
+  const previous = new Map(pingResults);
   const profiles = serverProfiles;
+  updatePingMethodControl();
   pingBtn.classList.add("testing");
   for (const profile of serverProfiles) pingResults.set(profile.id, "pending");
   refreshPingRows();
@@ -1447,7 +1475,7 @@ async function runPingTest() {
   const pingLabel = selectedPingMethod === "tcp" ? "TCP" : `HTTP ${selectedPingMethod.toUpperCase()}`;
   statusText.textContent = `Проверяем ${pingLabel}-пинг серверов…`;
   try {
-    const reply = await window.vpnApi.ping(selectedPingMethod);
+    const reply = await window.vpnApi.ping(selectedPingMethod, pingRun);
     if (profiles !== serverProfiles || requestBusy) return;
     if (!reply.ok) throw new Error(reply.error);
     for (const result of reply.result) pingResults.set(result.id, result);
@@ -1460,8 +1488,14 @@ async function runPingTest() {
     if (!requestBusy && profiles === serverProfiles) statusText.textContent = error.message || "Не удалось проверить задержку";
   } finally {
     pingBusy = false;
+    pingStopping = false;
+    updatePingMethodControl();
     if (profiles === serverProfiles) {
-      for (const profile of profiles) if (pingResults.get(profile.id) === "pending") pingResults.delete(profile.id);
+      for (const { id } of profiles) {
+        if (pingResults.get(id) !== "pending") continue;
+        if (previous.has(id)) pingResults.set(id, previous.get(id));
+        else pingResults.delete(id);
+      }
       refreshPingRows();
     }
     pingBtn.classList.remove("testing");
@@ -1471,6 +1505,7 @@ async function runPingTest() {
 
 pingBtn.addEventListener("click", runPingTest);
 
+window.vpnApi.onPing(receivePingBatch);
 window.vpnApi.onStateChange(applyPushedState);
 window.vpnApi.onProfileChange(applyAutoProfileChange);
 window.vpnApi.onTraffic(applyTraffic);
@@ -1579,8 +1614,8 @@ function updatePingMethodControl() {
   const method = pingMethods.find(item => item.id === selectedPingMethod) || pingMethods[0];
   pingMethodDescription.textContent = method.detail;
   const label = method.id === "tcp" ? "TCP-пинг" : `HTTP ${method.id.toUpperCase()}-пинг`;
-  pingBtn.setAttribute("aria-label", `Измерить ${label} серверов`);
-  pingBtn.title = `Измерить ${label}`;
+  pingBtn.title = pingBusy ? "Остановить проверку" : `Измерить ${label}`;
+  pingBtn.setAttribute("aria-label", pingBtn.title);
 }
 function validSubscriptionUrl(value) {
   return subscriptionStore.validURL(value);

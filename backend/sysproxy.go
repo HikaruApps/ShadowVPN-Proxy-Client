@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -34,6 +35,22 @@ type savedProxy struct {
 	HasServer bool   `json:"hasServer"`
 	HasOver   bool   `json:"hasOverride"`
 	HasAuto   bool   `json:"hasAutoUrl"`
+}
+
+var errProxyChanged = errors.New("Системный прокси изменён вне ShadowVPN. Проверьте настройки Windows")
+
+func (w *worker) checkProxyOwnership() error {
+	if w.proxyRestore == nil {
+		return nil
+	}
+	current, err := currentProxySettings()
+	if err != nil {
+		return err
+	}
+	if w.lastConnect == nil || current != appProxy(localHTTPPort, localSocksPort, w.lastConnect.Network.LAN) {
+		return errProxyChanged
+	}
+	return nil
 }
 
 type proxySnapshot struct{ Previous, Applied savedProxy }

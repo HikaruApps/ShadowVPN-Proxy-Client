@@ -1321,7 +1321,8 @@ button:disabled { cursor: wait; opacity: .65; }
   transform-box: view-box;
   transform-origin: 12px 17px;
 }
-.ping-btn.testing .ping-gauge-needle { animation: ping-gauge-sweep 620ms var(--motion) infinite alternate; }
+.ping-btn.testing .ping-gauge { display: none; }
+.ping-btn.testing::after { content: ""; display: block; width: 11px; height: 11px; border-radius: 2px; background: currentColor; }
 
 .server-text {
   flex: 1;
@@ -1367,14 +1368,9 @@ button:disabled { cursor: wait; opacity: .65; }
 .server-ping.unavailable { color: #d77a7a; }
 .server-ping.pending { animation: ping-pulse 900ms ease-in-out infinite; }
 
-@keyframes ping-gauge-sweep {
-  from { transform: rotate(-38deg); }
-  to { transform: rotate(38deg); }
-}
 @keyframes ping-pulse { 50% { opacity: .35; } }
 
 @media (prefers-reduced-motion: reduce) {
-  .ping-btn.testing .ping-gauge-needle,
   .server-ping.pending,
   .connected-location,
   .connection-details.encrypting .privacy-dot,

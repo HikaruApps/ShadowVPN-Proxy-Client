@@ -53,6 +53,9 @@ func (w *worker) switchServer(ctx context.Context, r request) error {
 	if w.instance == nil || w.lastConnect == nil {
 		return errors.New("VPN уже отключён")
 	}
+	if err := w.checkProxyOwnership(); err != nil {
+		return err
+	}
 	previous := *w.lastConnect
 	if r.KillSwitch != previous.KillSwitch || r.ConnectionMode != previous.ConnectionMode {
 		return errors.New("Сначала отключитесь для смены режима или Kill Switch")
@@ -69,6 +72,10 @@ func (w *worker) switchServer(ctx context.Context, r request) error {
 	if w.instance != nil {
 		return errors.New(err.Error() + ". Прежнее подключение сохранено")
 	}
+	if errors.Is(err, errProxyChanged) {
+		w.cancelReconnect()
+		return err
+	}
 	w.logf("switch failed, restoring previous configuration: %v", err)
 	previous.Method = "connect"
 	if retry := w.connect(ctx, previous); retry == nil {
@@ -81,6 +88,7 @@ func (w *worker) switchServer(ctx context.Context, r request) error {
 		w.scheduleRetry(ctx)
 		return errors.New("Восстанавливаем прежнее подключение. Kill Switch остаётся включён")
 	}
+	_ = w.close()
 	w.setState("disconnected")
 	w.cancelReconnect()
 	return errors.New("Не удалось подключиться к новому или предыдущему серверу")

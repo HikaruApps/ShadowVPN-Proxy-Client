@@ -57,33 +57,57 @@ func readProxySettings(key registry.Key) (savedProxy, error) {
 	return saved, err
 }
 
-func writeProxySettings(saved savedProxy) error {
-	key, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsKey, registry.SET_VALUE)
+type proxyRegistry struct {
+	path   string
+	notify func()
+}
+
+var winProxy = proxyRegistry{internetSettingsKey, notifyProxyChange}
+
+func (store proxyRegistry) write(saved savedProxy, restoring bool) error {
+	key, err := registry.OpenKey(registry.CURRENT_USER, store.path, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer key.Close()
-	var errs []error
-	setOrDelete := func(name, value string, present bool) {
+	defer store.notify()
+	setOrDelete := func(name, value string, present bool) error {
 		if present {
-			errs = append(errs, key.SetStringValue(name, value))
-		} else if err := key.DeleteValue(name); err != nil && !errors.Is(err, registry.ErrNotExist) {
-			errs = append(errs, err)
+			return key.SetStringValue(name, value)
 		}
-	}
-	setOrDelete("ProxyServer", saved.Server, saved.HasServer)
-	if err := errors.Join(errs...); err != nil {
+		err := key.DeleteValue(name)
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
-	setOrDelete("ProxyOverride", saved.Override, saved.HasOver)
-	setOrDelete("AutoConfigURL", saved.AutoURL, saved.HasAuto)
-	errs = append(errs, key.SetDWordValue("ProxyEnable", saved.Enable))
-	notifyProxyChange()
-	return errors.Join(errs...)
+	// The server value identifies ownership. Write it first on activation,
+	// last on recovery so that another attempt can finish a partial restore.
+	server := func() error { return setOrDelete("ProxyServer", saved.Server, saved.HasServer) }
+	if !restoring {
+		if err := server(); err != nil {
+			return err
+		}
+	}
+	if err := setOrDelete("ProxyOverride", saved.Override, saved.HasOver); err != nil {
+		return err
+	}
+	if err := setOrDelete("AutoConfigURL", saved.AutoURL, saved.HasAuto); err != nil {
+		return err
+	}
+	if err := key.SetDWordValue("ProxyEnable", saved.Enable); err != nil {
+		return err
+	}
+	if restoring {
+		return server()
+	}
+	return nil
 }
 
-func currentProxySettings() (savedProxy, error) {
-	key, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsKey, registry.QUERY_VALUE)
+func currentProxySettings() (savedProxy, error) { return winProxy.current() }
+
+func (store proxyRegistry) current() (savedProxy, error) {
+	key, err := registry.OpenKey(registry.CURRENT_USER, store.path, registry.QUERY_VALUE)
 	if err != nil {
 		return savedProxy{}, err
 	}
@@ -92,10 +116,14 @@ func currentProxySettings() (savedProxy, error) {
 }
 
 func enableSystemProxy(httpPort, socksPort int, lan bool) (func() error, error) {
-	if err := restoreSystemProxy(); err != nil {
+	return winProxy.enable(appProxy(httpPort, socksPort, lan))
+}
+
+func (store proxyRegistry) enable(ours savedProxy) (func() error, error) {
+	if err := store.restore(); err != nil {
 		return nil, err
 	}
-	previous, err := currentProxySettings()
+	previous, err := store.current()
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +131,6 @@ func enableSystemProxy(httpPort, socksPort int, lan bool) (func() error, error) 
 	if err != nil {
 		return nil, err
 	}
-	ours := appProxy(httpPort, socksPort, lan)
 	data, err := json.Marshal(proxySnapshot{Previous: previous, Applied: ours})
 	if err != nil {
 		return nil, err
@@ -116,18 +143,20 @@ func enableSystemProxy(httpPort, socksPort int, lan bool) (func() error, error) 
 		return nil, err
 	}
 	// Abort if the user's settings changed while the backup was written.
-	current, err := currentProxySettings()
+	current, err := store.current()
 	if err != nil || current != previous {
 		_ = os.Remove(marker)
 		return nil, errors.New("Настройки прокси Windows изменились во время подключения")
 	}
-	if err = writeProxySettings(ours); err != nil {
-		return nil, errors.Join(err, restoreSystemProxy())
+	if err = store.write(ours, false); err != nil {
+		return nil, errors.Join(err, store.restore())
 	}
-	return restoreSystemProxy, nil
+	return store.restore, nil
 }
 
-func restoreSystemProxy() error {
+func restoreSystemProxy() error { return winProxy.restore() }
+
+func (store proxyRegistry) restore() error {
 	marker, err := proxyMarkerPath()
 	if err != nil {
 		return err
@@ -159,12 +188,12 @@ func restoreSystemProxy() error {
 		snapshot.Applied = appProxy(localHTTPPort, localSocksPort, true)
 		snapshot.Applied.Override = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;<local>"
 	}
-	current, err := currentProxySettings()
+	current, err := store.current()
 	if err != nil {
 		return err
 	}
 	if restored := snapshot.restore(current); restored != current {
-		if err = writeProxySettings(restored); err != nil {
+		if err = store.write(restored, true); err != nil {
 			return err
 		}
 	}

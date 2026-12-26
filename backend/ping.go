@@ -24,6 +24,8 @@ type PingResult struct {
 }
 
 type pingOptions struct {
+	Run               uint32
+	progress          chan<- PingResult
 	Fragmentation     bool
 	OutboundInterface string
 	AllowEndpoint     func(proxyEndpoint) error
@@ -282,6 +284,9 @@ func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, m
 					}
 				}
 				results[index] = PingResult{ID: profile.ID, LatencyMS: latency, Available: err == nil, ResolvedAddress: resolvedAddress}
+				if options.progress != nil && ctx.Err() == nil {
+					options.progress <- results[index]
+				}
 			}
 		}()
 	}
@@ -307,21 +312,59 @@ func (w *worker) stopPing() {
 		w.pingCancel()
 		<-w.pingDone
 		w.pingCancel = nil
+		w.pingRun = 0
 	}
 }
 func (w *worker) startPing(parent context.Context, id int, method string, options pingOptions) {
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
-	w.pingDone, w.pingCancel = done, cancel
+	w.pingDone, w.pingCancel, w.pingRun = done, cancel, options.Run
 	profiles := w.profiles
 	go func() {
 		defer close(done)
 		defer cancel()
+		ctx = context.WithValue(ctx, endpointCacheKey{}, &endpointLookups{})
+		// One bounded queue per run. Stop the reporter before sending the final
+		// reply, so a delayed event cannot outlive its request on the wire.
+		updates := make(chan PingResult, 32)
+		reported := make(chan struct{})
+		if options.Run != 0 {
+			options.progress = updates
+			go func() {
+				defer close(reported)
+				w.reportPing(ctx, options.Run, updates)
+			}()
+		}
 		results := pingProfilesWithAutoMethodOptions(ctx, profiles, method, options)
+		if options.Run != 0 {
+			close(updates)
+			<-reported
+		}
 		if ctx.Err() != nil {
 			w.send(map[string]any{"id": id, "ok": false, "error": "Проверка отменена"})
 			return
 		}
 		w.send(map[string]any{"id": id, "ok": true, "result": results})
 	}()
+}
+
+// The final reply contains every result, including the last partial batch.
+func (w *worker) reportPing(ctx context.Context, run uint32, updates <-chan PingResult) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	batch := make([]PingResult, 0, 32)
+	for {
+		select {
+		case sample, ok := <-updates:
+			if !ok {
+				return
+			}
+			batch = append(batch, sample)
+		case <-ticker.C:
+			if len(batch) > 0 && ctx.Err() == nil {
+				w.send(map[string]any{"event": "ping", "run": run, "samples": batch})
+				batch = batch[:0]
+			}
+		}
+	}
 }

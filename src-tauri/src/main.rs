@@ -292,6 +292,7 @@ async fn vpn_disconnect(service: State<'_, Service>) -> Result<Value, String> {
 #[tauri::command]
 async fn vpn_ping(
     ping_method: Option<String>,
+    ping_run: Option<u32>,
     service: State<'_, Service>,
 ) -> Result<Value, String> {
     let ping_method = match ping_method.as_deref() {
@@ -299,7 +300,16 @@ async fn vpn_ping(
         Some("get") => "get",
         _ => "tcp",
     };
-    query(&service, "ping", json!({"pingMethod":ping_method})).await
+    query(
+        &service,
+        "ping",
+        json!({"pingMethod":ping_method,"pingRun":ping_run.unwrap_or(0)}),
+    )
+    .await
+}
+#[tauri::command]
+async fn vpn_stop_ping(ping_run: u32, service: State<'_, Service>) -> Result<Value, String> {
+    query(&service, "stopPing", json!({"pingRun":ping_run})).await
 }
 /// The subscription list (its links are access keys) is kept by the core,
 /// sealed with DPAPI, instead of WebView localStorage.
@@ -636,6 +646,7 @@ fn main() {
                 let state_handle = handle.clone();
                 let profile_handle = handle.clone();
                 let traffic_handle = handle.clone();
+                let ping_handle = handle.clone();
                 let log_handle = handle.clone();
                 let exit_handle = handle.clone();
                 let connect_menu_item = connect_menu_item.clone();
@@ -653,6 +664,9 @@ fn main() {
                     },
                     move |traffic| {
                         let _ = traffic_handle.emit("vpn:traffic", traffic);
+                    },
+                    move |progress| {
+                        let _ = ping_handle.emit("vpn:ping", progress);
                     },
                     move |line| {
                         let _ = log_handle.emit("vpn:log", line);
@@ -678,6 +692,7 @@ fn main() {
             vpn_connect,
             vpn_disconnect,
             vpn_ping,
+            vpn_stop_ping,
             vpn_route_check,
             vpn_network_audit,
             vpn_prepare_geo,

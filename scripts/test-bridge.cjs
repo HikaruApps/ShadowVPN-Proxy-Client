@@ -78,7 +78,17 @@ vm.runInNewContext(fs.readFileSync('src/renderer/tauri-bridge.js', 'utf8'), { wi
   await window.vpnApi.openExternalURL('https://t.me/support');
   assert.equal(calls.at(-1)[0], 'vpn_open_url');
   await window.vpnApi.disconnect(); assert.equal(calls.at(-1)[0], 'vpn_disconnect');
-  await window.vpnApi.ping('head'); assert.equal(calls.at(-1)[0], 'vpn_ping'); assert.equal(calls.at(-1)[1].pingMethod, 'head');
+  let batch;
+  const stopPingEvents = window.vpnApi.onPing(value => { batch = value; });
+  listeners.get('vpn:ping')({payload:{run:17,samples:[{id:'test',available:true,latencyMs:33}]}});
+  assert.equal(batch.samples[0].latencyMs, 33);
+  stopPingEvents();
+  listeners.get('vpn:ping')({payload:null});
+  assert.equal(batch.run, 17);
+  await window.vpnApi.stopPing(17);
+  assert.equal(calls.at(-1)[0], 'vpn_stop_ping');
+  assert.equal(calls.at(-1)[1].pingRun, 17);
+  await window.vpnApi.ping('head', 18); assert.equal(calls.at(-1)[1].pingRun, 18); assert.equal(calls.at(-1)[0], 'vpn_ping'); assert.equal(calls.at(-1)[1].pingMethod, 'head');
   await window.vpnApi.publicIp(true); assert.equal(calls.at(-1)[0], 'vpn_public_ip'); assert.equal(calls.at(-1)[1].masked, true);
   await window.vpnApi.deviceInfo(); assert.equal(calls.at(-1)[0], 'vpn_device_info');
   await window.vpnApi.checkUpdate(); assert.equal(calls.at(-1)[0], 'vpn_check_update');

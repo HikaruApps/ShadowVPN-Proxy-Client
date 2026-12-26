@@ -137,6 +137,13 @@ func (w *worker) reconnect(ctx context.Context, reason string) {
 	if w.lastConnect == nil {
 		return
 	}
+	if err := w.checkProxyOwnership(); err != nil {
+		w.logf("stopping reconnect: %v", err)
+		_ = w.close()
+		w.cancelReconnect()
+		w.setState("disconnected")
+		return
+	}
 	last := *w.lastConnect
 	w.reconnectAttempt++
 	w.logf("auto reconnect attempt=%d reason=%s", w.reconnectAttempt, reason)

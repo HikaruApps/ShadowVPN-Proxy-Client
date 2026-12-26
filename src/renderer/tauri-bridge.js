@@ -4,6 +4,7 @@
   const { listen } = window.__TAURI__.event;
   const subscribers = new Set();
   const profileSubscribers = new Set();
+  const pingSubscribers = new Set();
   const trafficSubscribers = new Set();
   const logSubscribers = new Set();
   const updateProgressSubscribers = new Set();
@@ -18,6 +19,9 @@
   }).catch(() => {});
   listen('vpn:profile', event => {
     for (const callback of profileSubscribers) callback(event.payload);
+  }).catch(() => {});
+  listen('vpn:ping', event => {
+    for (const callback of pingSubscribers) callback(event.payload);
   }).catch(() => {});
   listen('vpn:traffic', event => {
     for (const callback of trafficSubscribers) callback(event.payload);
@@ -48,7 +52,9 @@
     auditNetwork: () => call('vpn_network_audit'),
     prepareGeo: (routeMode, directDomains, geoIpUrl, geoSiteUrl) => call('vpn_prepare_geo', { routeMode, directDomains, geoIpUrl, geoSiteUrl }),
     disconnect: () => call('vpn_disconnect'),
-    ping: (pingMethod = 'tcp') => call('vpn_ping', { pingMethod }),
+    ping: (pingMethod = 'tcp', pingRun = 0) => call('vpn_ping', { pingMethod, pingRun }),
+    stopPing: pingRun => call('vpn_stop_ping', { pingRun }),
+    onPing: callback => { pingSubscribers.add(callback); return () => pingSubscribers.delete(callback); },
     loadVault: () => call('vpn_vault_load'),
     saveVault: data => call('vpn_vault_save', { data }),
     setCloseToTray: enabled => call('vpn_set_close_to_tray', { enabled }),

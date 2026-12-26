@@ -39,6 +39,15 @@ jobs:
       - name: Test Windows core
         working-directory: backend
         run: go test -count=1 -mod=readonly -timeout 3m ./...
+      - name: Exercise isolated Wintun routes and validate WFP transaction
+        working-directory: backend
+        shell: pwsh
+        env:
+          SHADOWVPN_TEST_ADAPTER: '1'
+        run: |
+          go test -mod=readonly -c -o ../bin/network.test.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ../bin/network.test.exe -test.run '^TestIsolatedWintunAndWFP$' -test.timeout 90s -test.v
       - name: Build core
         working-directory: backend
         run: go build -mod=readonly -o ../bin/shadowvpn-core.exe .

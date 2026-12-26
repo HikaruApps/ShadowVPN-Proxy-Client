@@ -1199,12 +1199,12 @@ func runtimeConfigWithRouting(outbounds []any, dns dnsPreset, outboundInterface 
 	// when the default full-VPN mode is selected because no rule points to it.
 	runtimeOutbounds := make([]any, 0, len(outbounds)+2)
 	runtimeOutbounds = append(runtimeOutbounds, outbounds...)
-	directSettings := map[string]any{}
+	direct := map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{}}
 	if routing.Managed {
 		// Avoid a second lookup via the OS resolver, especially for split DNS.
-		directSettings["domainStrategy"] = "ForceIP"
+		direct["streamSettings"] = map[string]any{"sockopt": map[string]any{"domainStrategy": "ForceIP"}}
 	}
-	runtimeOutbounds = append(runtimeOutbounds, map[string]any{"tag": "direct", "protocol": "freedom", "settings": directSettings})
+	runtimeOutbounds = append(runtimeOutbounds, direct)
 	if (routing.Managed || dns.DoHURL != "") && !routing.Proxy {
 		runtimeOutbounds = append(runtimeOutbounds, map[string]any{"tag": "dns-out", "protocol": "dns", "settings": map[string]any{}})
 	}
@@ -1218,7 +1218,7 @@ func runtimeConfigWithRouting(outbounds []any, dns dnsPreset, outboundInterface 
 		}
 	}
 	config := map[string]any{
-		"log":       map[string]any{"loglevel": "warning"},
+		"log":       map[string]any{"loglevel": "warning", "access": "none"},
 		"inbounds":  inbounds,
 		"outbounds": runtimeOutbounds,
 		"policy": map[string]any{"system": map[string]any{

@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-const appVersion = "0.27.0"
+const appVersion = "0.27.3"
 const appUserAgent = "shadowvpn/" + appVersion
 
 type deviceInfo struct {

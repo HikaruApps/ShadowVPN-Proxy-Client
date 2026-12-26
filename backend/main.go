@@ -41,6 +41,7 @@ type request struct {
 	KillSwitch     bool           `json:"killSwitch"`
 	AutoProfileIDs []string       `json:"autoProfileIds"`
 	Masked         bool           `json:"masked"`
+	PingRun        uint32         `json:"pingRun"`
 	PingMethod     string         `json:"pingMethod"`
 	RouteMode      string         `json:"routeMode"`
 	DirectDomains  []string       `json:"directDomains"`
@@ -63,6 +64,7 @@ func connectionInfoForProfile(profile Profile) connectionInfo {
 type worker struct {
 	pool          []Profile
 	guardProfiles []Profile
+	pingRun       uint32
 	pingCancel    context.CancelFunc
 	pingDone      chan struct{}
 	recent        []string
@@ -195,10 +197,10 @@ func (w *worker) startAutoMonitor(parent context.Context, instance *core.Instanc
 		}
 	}()
 }
-func (w *worker) closeTunnel(preserveKillSwitch bool) error {
+func (w *worker) closeTunnel(preserveNetwork bool) error {
 	w.stopPing()
 	w.pool = nil
-	if !preserveKillSwitch {
+	if !preserveNetwork {
 		w.guardProfiles = nil
 	}
 	w.stopHealthMonitor()
@@ -206,13 +208,13 @@ func (w *worker) closeTunnel(preserveKillSwitch bool) error {
 	w.stopTrafficMonitor()
 	w.clearActiveProfile()
 	var closeErr error
-	if w.proxyRestore != nil {
+	if w.proxyRestore != nil && !preserveNetwork {
 		w.logf("restoring the previous system proxy settings")
 		closeErr = w.proxyRestore()
 		w.proxyRestore = nil
 	}
 	if w.instance == nil {
-		if w.killSwitch != nil && !preserveKillSwitch {
+		if w.killSwitch != nil && !preserveNetwork {
 			w.logf("disabling kill switch WFP policy")
 			closeErr = errors.Join(closeErr, w.killSwitch.Close())
 			w.killSwitch = nil
@@ -227,7 +229,7 @@ func (w *worker) closeTunnel(preserveKillSwitch bool) error {
 	if tunnel != 0 {
 		closeErr = errors.Join(closeErr, verifyTunnelClosed(tunnel))
 	}
-	if w.killSwitch != nil && !preserveKillSwitch {
+	if w.killSwitch != nil && !preserveNetwork {
 		w.logf("disabling kill switch WFP policy")
 		closeErr = errors.Join(closeErr, w.killSwitch.Close())
 		w.killSwitch = nil
@@ -519,8 +521,13 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		return errors.New("Xray отклонил конфигурацию сервера")
 	}
 	if switching {
+		if err := w.checkProxyOwnership(); err != nil {
+			return err
+		}
 		w.setState("disconnecting")
-		if err := w.closeTunnel(true); err != nil {
+		// Keep WinINET pointing at the loopback proxy while replacing its
+		// listener, so browsers do not briefly fall back to direct access.
+		if err := w.closeTunnel(killSwitch || routing.Proxy && r.Network.LAN == w.lastConnect.Network.LAN); err != nil {
 			return err
 		}
 	}
@@ -537,7 +544,7 @@ func (w *worker) connect(ctx context.Context, r request) error {
 	w.logf("starting Xray instance and Wintun adapter")
 	if e = instance.Start(); e != nil {
 		w.logf("Xray start failed: %v", e)
-		_ = w.closeTunnel(killSwitch)
+		_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
 		if w.killSwitch == nil {
 			w.setState("disconnected")
 		}
@@ -565,7 +572,7 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		}
 		if e != nil {
 			w.logf("kill switch activation failed: %v", e)
-			_ = w.closeTunnel(killSwitch)
+			_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
 			if w.killSwitch == nil {
 				w.setState("disconnected")
 			}
@@ -580,18 +587,24 @@ func (w *worker) connect(ctx context.Context, r request) error {
 	e = probeThroughInstance(probeCtx, instance, 24*time.Second)
 	if e != nil {
 		w.logf("connectivity probe failed: %v", e)
-		_ = w.closeTunnel(killSwitch)
+		_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
 		if w.killSwitch == nil {
 			w.setState("disconnected")
 		}
 		return errors.New("TUN запущен, но проверка интернета через сервер не прошла. Соединение отключено")
 	}
 	w.logf("connectivity probe passed; tunnel is ready")
-	if routing.Proxy {
+	if routing.Proxy && w.proxyRestore != nil {
+		if err := w.checkProxyOwnership(); err != nil {
+			_ = w.close()
+			w.setState("disconnected")
+			return err
+		}
+	} else if routing.Proxy {
 		restore, proxyErr := enableSystemProxy(localHTTPPort, localSocksPort, r.Network.LAN)
 		if proxyErr != nil {
 			w.logf("system proxy activation failed: %v", proxyErr)
-			_ = w.closeTunnel(killSwitch)
+			_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
 			if w.killSwitch == nil {
 				w.setState("disconnected")
 			}
@@ -840,6 +853,10 @@ func runWorker(parent context.Context, input, output *os.File, diag *log.Logger)
 				result, err = w.auditNetwork()
 			case "routeCheck":
 				result, err = w.checkRoute(r.Data)
+			case "stopPing":
+				if r.PingRun == w.pingRun {
+					w.stopPing()
+				}
 			case "ping":
 				method := strings.ToLower(r.PingMethod)
 				if method != "head" && method != "get" {
@@ -849,7 +866,7 @@ func runWorker(parent context.Context, input, output *os.File, diag *log.Logger)
 				if len(w.profiles) == 0 {
 					err = errors.New("Сначала добавьте подписку")
 				} else {
-					options := pingOptions{}
+					options := pingOptions{Run: r.PingRun}
 					if w.instance != nil {
 						options.OutboundInterface, err = physicalOutboundInterface()
 						if err == nil && w.killSwitch != nil {
