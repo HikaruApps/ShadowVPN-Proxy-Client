@@ -106,46 +106,19 @@ fn normalized_traffic(value: &Value) -> Option<Value> {
     }))
 }
 
-/// A core that hung (or whose parent crashed) keeps the Wintun adapter and the
-/// Kill Switch WFP session alive, which blocks all traffic for the new core
-/// until a reboot. The app is single-instance, so any running core is stale.
-#[cfg(windows)]
-pub fn terminate_stale_cores(executable: &Path) -> bool {
-    use std::os::windows::process::CommandExt;
-    let Some(name) = executable.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let killed = Command::new("taskkill")
-        .args(["/F", "/T", "/IM", name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x08000000)
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if killed {
-        // Let Windows tear down the process-owned adapter and WFP session.
-        thread::sleep(Duration::from_millis(800));
-    }
-    killed
-}
-
-#[cfg(not(windows))]
-pub fn terminate_stale_cores(_executable: &Path) -> bool {
-    false
-}
-
 impl Backend {
     pub fn spawn(
         executable: &Path,
         on_state: impl Fn(String) + Send + Sync + 'static,
         on_profile: impl Fn(Value) + Send + Sync + 'static,
         on_traffic: impl Fn(Value) + Send + Sync + 'static,
+        on_ping: impl Fn(Value) + Send + Sync + 'static,
         on_log: impl Fn(String) + Send + Sync + 'static,
         on_exit: impl Fn() + Send + Sync + 'static,
     ) -> Result<Arc<Self>, String> {
         let mut command = Command::new(executable);
+        #[cfg(all(windows, feature = "service-client"))]
+        command.arg("--service-client");
         command
             .current_dir(executable.parent().ok_or("Не найдена папка ядра")?)
             .stdin(Stdio::piped())
@@ -230,6 +203,13 @@ impl Backend {
                         profile_callback(profile.clone());
                     }
                 }
+                if msg["event"] == "ping" {
+                    if let (Some(run), Some(samples)) =
+                        (msg["run"].as_u64(), msg["samples"].as_array())
+                    {
+                        on_ping(json!({"run":run, "samples":samples}));
+                    }
+                }
                 if msg["event"] == "traffic" {
                     if let Some(traffic) = msg.get("traffic").and_then(normalized_traffic) {
                         traffic_callback(traffic);
@@ -301,11 +281,27 @@ impl Backend {
             return Err(e);
         }
         // The first connection may also bootstrap and validate custom GeoData.
-        let timeout = if method == "connect" { 180 } else { 60 };
+        let timeout = match method {
+            "switch" => 360, // includes a possible rollback
+            "connect" => 180,
+            _ => 60,
+        };
         match rx.recv_timeout(Duration::from_secs(timeout)) {
             Ok(reply) => reply,
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
+                if matches!(
+                    method,
+                    "ping"
+                        | "stopPing"
+                        | "prepareGeo"
+                        | "publicIp"
+                        | "deviceInfo"
+                        | "routeCheck"
+                        | "networkAudit"
+                ) {
+                    return Err("Время ожидания проверки истекло".into());
+                }
                 self.stdin.lock().unwrap().take();
                 let finished = self.finished.clone();
                 let child = self.child.clone();
@@ -385,9 +381,10 @@ fn wait_finished(finished: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
     true
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::{fs, os::unix::fs::PermissionsExt};
     #[test]
     fn sensitive_server_values_are_redacted() {
@@ -414,6 +411,7 @@ mod tests {
         assert!(normalized_traffic(&json!({"uploadBytes": -1})).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn ipc_state_errors_and_graceful_eof() {
         let folder = std::env::temp_dir().join(format!("shadowvpn-ipc-{}", std::process::id()));
@@ -434,6 +432,7 @@ mod tests {
             move |sample| {
                 *traffic_callback.lock().unwrap() = sample;
             },
+            |_| {},
             |_| {},
             || {},
         )

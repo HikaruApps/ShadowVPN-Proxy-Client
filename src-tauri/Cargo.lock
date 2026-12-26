@@ -3341,13 +3341,14 @@ dependencies = [
 
 [[package]]
 name = "shadowvpn"
-version = "0.27.0"
+version = "0.27.3"
 dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

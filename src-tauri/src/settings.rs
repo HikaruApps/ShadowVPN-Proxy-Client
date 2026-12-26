@@ -9,10 +9,10 @@ pub fn validate_dns_request(
     if ["cloudflare", "google", "quad9"].contains(&dns.as_str()) {
         return Ok((dns, Vec::new(), String::new()));
     }
-    if dns == "subscription-doh" {
+    if dns == "subscription-doh" || dns == "custom-doh" {
         let value = dns_doh.unwrap_or_default();
         if !valid_https_endpoint(&value, false) {
-            return Err("Подписка не предоставила корректный DoH-адрес".into());
+            return Err("Проверьте HTTPS-адрес DNS".into());
         }
         return Ok((dns, Vec::new(), value));
     }
@@ -61,9 +61,45 @@ pub fn valid_https_endpoint(value: &str, allow_query: bool) -> bool {
     !authority.is_empty() && !authority.contains('@')
 }
 
+pub fn validate_network(options: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let v = options.unwrap_or_else(|| serde_json::json!({}));
+    if !v.is_object() || v.to_string().len() > 4096 {
+        return Err("Некорректные настройки сети".into());
+    }
+    let backup = v["backupDoh"].as_str().unwrap_or_default();
+    if !backup.is_empty() && !valid_https_endpoint(backup, false) {
+        return Err("Проверьте адрес резервного DoH".into());
+    }
+    let direct = v["directDns"].as_str().unwrap_or_default();
+    if !direct.is_empty() {
+        validate_dns_request(Some("custom".into()), Some(vec![direct.into()]), None)?;
+    }
+    Ok(serde_json::json!({
+        "directDns": direct, "backupDoh": backup,
+        "lan": v["lan"] == true, "preferIPv6": v["preferIPv6"] == true, "debug": v["debug"] == true
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_network_settings() {
+        use serde_json::json;
+        assert!(validate_network(Some(json!({"directDns":"0.0.0.0"}))).is_err());
+        assert!(validate_network(Some(json!({"backupDoh":"http://bad.test"}))).is_err());
+        assert!(validate_network(Some(
+            json!({"directDns":"192.168.1.1","backupDoh":"https://dns.test/dns-query"})
+        ))
+        .is_ok());
+        assert!(validate_dns_request(
+            Some("custom-doh".into()),
+            None,
+            Some("https://dns.test".into())
+        )
+        .is_ok());
+    }
 
     #[test]
     fn validates_built_in_and_custom_dns() {

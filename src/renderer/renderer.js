@@ -96,6 +96,7 @@ const subscriptionScopeOverview = document.getElementById("subscriptionScopeOver
 const subscriptionEditorTitle = document.getElementById("subscriptionEditorTitle");
 const subscriptionEditorHint = document.getElementById("subscriptionEditorHint");
 const managedSubscriptionUrl = document.getElementById("managedSubscriptionUrl");
+const excludeDuplicates = document.getElementById("excludeDuplicates");
 const managedSubscriptionError = document.getElementById("managedSubscriptionError");
 const subscriptionMetadata = document.getElementById("subscriptionMetadata");
 const subscriptionSupportBtn = document.getElementById("subscriptionSupportBtn");
@@ -118,7 +119,7 @@ let logsLoading = false;
 let pendingLogLines = [];
 let logLineCount = 0;
 let sortMenuOpen = false;
-const { serverFlagAndName, sortServerProfiles, filterServerProfiles } = window.shadowVpnDisplay;
+const { serverFlagAndName, sortServerProfiles, readFavorites, toggleFavorite, filterServerProfiles } = window.shadowVpnDisplay;
 const { normalizeTraffic, formatBytes, formatSpeed } = window.shadowVpnTraffic;
 const { dnsProviders, readDNS, writeDNS, readCustomDNS, writeCustomDNS, readFragmentation, writeFragmentation, readKillSwitch, writeKillSwitch, autoUpdateIntervals, readAutoUpdate, writeAutoUpdate, readLastSubscriptionSync, writeLastSubscriptionSync, pingMethods, readPingMethod, writePingMethod, readPingOnOpen, writePingOnOpen, readCloseToTray, writeCloseToTray, readAutoReconnect, writeAutoReconnect, connectionModes, readConnectionMode, writeConnectionMode, routingModes, readRoutingMode, writeRoutingMode, readRoutingDomains, writeRoutingDomains, readGeoIPURL, writeGeoIPURL, readGeoSiteURL, writeGeoSiteURL, validateGeoDataSources, parseCustomDNS } = window.shadowVpnSettings;
 const groupStore = window.shadowVpnGroups;
@@ -151,8 +152,8 @@ function scheduleVaultSave() {
 async function loadSubscriptionVault() {
   const reply = await window.vpnApi.loadVault();
   if (!reply.ok) {
-    // The core is unavailable: keep working from localStorage this session.
-    subscriptionStore.useStorage(window.localStorage);
+    // Keep new access keys in memory if the protected vault is unavailable.
+    statusText.textContent = reply.error || "Защищённое хранилище недоступно. Изменения не сохранятся";
     return;
   }
   let saved = null;
@@ -200,14 +201,86 @@ let updateBusy = false;
 const sortStorageKey = "shadowvpn.serverSort";
 const sortModes = new Set(["alphabetical", "subscription", "latency"]);
 let selectedSort = "subscription";
-const categoryLabels = new Map([
-  ["all", "Все серверы"],
-  ["fast", "Быстрые"],
-  ["p2p", "P2P"],
-  ["gemini", "Gemini"],
-  ["warp", "WARP"],
-  ["no-tls", "No TLS"],
-]);
+const netInputs = Object.fromEntries(["customDoh", "backupDoh", "directDns", "preferIPv6", "debugNetwork", "bypassLan"]
+  .map(id => [id, document.getElementById(id)]));
+const networkError = document.getElementById("networkError");
+for (const [id, input] of Object.entries(netInputs)) {
+  const key = "shadowvpn.network." + id;
+  const toggle = input.type === "checkbox";
+  try {
+    const saved = localStorage.getItem(key);
+    if (toggle) input.checked = saved === "true";
+    else input.value = saved || "";
+  } catch { /* Defaults remain available. */ }
+  input.addEventListener("input", () => {
+    networkError.textContent = "";
+    try { localStorage.setItem(key, toggle ? String(input.checked) : input.value.trim()); }
+    catch { /* Keep the session value. */ }
+  });
+}
+
+function networkSettings() {
+  const settings = {
+    lan: netInputs.bypassLan.checked,
+    preferIPv6: netInputs.preferIPv6.checked,
+    debug: netInputs.debugNetwork.checked,
+    directDns: selectedRoutingMode === "full" ? "" : netInputs.directDns.value.trim(),
+    backupDoh: netInputs.backupDoh.value.trim(),
+  };
+  if (settings.lan && killSwitchEnabled) throw new Error("Для Kill Switch отключите прямой доступ к локальной сети");
+  if (settings.directDns) {
+    const check = parseCustomDNS(settings.directDns);
+    if (check.error || check.servers.length !== 1) throw new Error("Для прямых соединений укажите один IP DNS-сервера");
+  }
+  const primaryDoh = selectedDNS === "custom-doh" ? netInputs.customDoh.value.trim() : "";
+  if (selectedDNS === "custom-doh" && !primaryDoh) throw new Error("Укажите адрес DoH");
+  for (const value of [settings.backupDoh, primaryDoh]) {
+    if (value) {
+      try {
+        const url = new URL(value);
+        if (url.protocol === "https:" && !url.username && !url.password && !/[?#\s]/.test(value)) continue;
+      } catch { /* Report a single validation message. */ }
+      throw new Error("Укажите HTTPS-адрес DNS без пароля, параметров и фрагмента");
+    }
+  }
+  return settings;
+}
+
+function bindNetworkCheck(buttonId, outputId, run) {
+  const button = document.getElementById(buttonId);
+  const output = document.getElementById(outputId);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    output.textContent = "Проверяем…";
+    try {
+      const reply = await run();
+      output.classList.toggle("failed", !reply.ok);
+      output.textContent = reply.ok ? reply.result : reply.error;
+    } catch { output.classList.add("failed"); output.textContent = "Не удалось выполнить проверку"; }
+    finally { button.disabled = false; }
+  });
+}
+
+bindNetworkCheck("auditNetwork", "auditResult", () => window.vpnApi.auditNetwork());
+bindNetworkCheck("checkRoute", "routeResult", async () => {
+  const host = document.getElementById("routeHost").value.trim();
+  const reply = await window.vpnApi.checkRoute(host);
+  if (!reply.ok) return reply;
+  const { direct, server, rule, mode } = reply.result;
+  return { ok: true, result: [host, direct ? "Напрямую" : "Через VPN", rule, server,
+    mode === "proxy" ? "Системный прокси" : "TUN"].filter(Boolean).join(" · ") };
+});
+bindNetworkCheck("prepareGeo", "geoStatus", async () => {
+  const geo = updateGeoDataValidation();
+  if (geo.error) return { ok: false, error: geo.error };
+  const reply = await window.vpnApi.prepareGeo(selectedRoutingMode, routingDomainsValue.split(/\r?\n/), geo.geoIPURL, geo.geoSiteURL);
+  return reply.ok ? { ok: true, result: "Базы готовы" } : reply;
+});
+
+const favorites = readFavorites();
+const serverCountLabel = new Intl.PluralRules("ru");
+const serverNoun = { one: "сервер", few: "сервера", many: "серверов" };
+const selectionNote = document.getElementById("selectionNote");
 let selectedCategory = "all";
 try {
   const savedSort = localStorage.getItem(sortStorageKey);
@@ -225,28 +298,56 @@ const STATUS_LABEL = {
 // One-shot render hints: cards slide in after a new list, sort or category;
 // pings that just came back land with a small overshoot.
 let revealNextRender = false;
-let arrivedPingIds = new Set();
+let pingRun = 0;
+let pingStopping = false;
+
+let pingBusy = false;
+function paintPing(ping, id, arrived) {
+    ping.className = "server-ping";
+    const result = pingResults.get(id);
+    if (result === "pending") {
+      ping.textContent = "…";
+      ping.classList.add("pending");
+    } else if (result?.available) {
+      ping.textContent = `${result.latencyMs} мс`;
+      ping.classList.add(result.latencyMs >= 250 ? "critical" : result.latencyMs >= 120 ? "slow" : "good");
+    } else if (result) {
+      ping.textContent = "н/д";
+      ping.classList.add("unavailable");
+    } else {
+      ping.textContent = "—";
+    }
+    if (result && result !== "pending" && arrived) ping.classList.add("arrived");
+}
+
+function refreshPingRows() {
+  if (selectedSort === "latency" && !pingBusy) { renderServerList(); return; }
+  for (const row of serverList.querySelectorAll(".server-card")) {
+    paintPing(row.querySelector(".server-ping"), row.dataset.groupId, !pingBusy);
+  }
+}
 
 function renderServerList() {
   const reveal = revealNextRender && !reducedMotion();
-  const arrived = arrivedPingIds;
   revealNextRender = false;
-  arrivedPingIds = new Set();
   serverList.replaceChildren();
-  const visibleProfiles = filterServerProfiles(serverProfiles, selectedCategory);
-  if (currentState === "disconnected" && !visibleProfiles.some(profile => profile.id === selectedGroupId)) {
-    selectedGroupId = visibleProfiles[0]?.id || "";
-  }
+  const visibleProfiles = filterServerProfiles(serverProfiles, selectedCategory, favorites);
+  updateSelectionNote();
   if (!visibleProfiles.length) {
     const empty = document.createElement("div");
     empty.className = "server-list-empty";
-    empty.textContent = "В этой категории пока нет серверов";
+    empty.textContent = selectedCategory === "favorites"
+      ? "Нажмите на сердце рядом с пингом, чтобы добавить сервер в избранное."
+      : "В подписке пока нет серверов";
     serverList.append(empty);
     return;
   }
   for (const [index, profile] of sortServerProfiles(visibleProfiles, pingResults, selectedSort).entries()) {
-    const card = document.createElement("button");
-    card.type = "button";
+    const card = document.createElement("div");
+    const select = document.createElement("button");
+    select.type = "button";
+    select.className = "server-select";
+    select.setAttribute("aria-pressed", String(profile.id === selectedGroupId));
     card.className = "server-card";
     card.style.setProperty("--i", String(Math.min(index, 12)));
     if (reveal) card.classList.add("reveal");
@@ -259,9 +360,9 @@ function renderServerList() {
     const icon = document.createElement("div");
     icon.className = "server-icon";
     icon.setAttribute("aria-hidden", "true");
-    if (profile.auto) {
+    if (profile.auto || profile.memberCount) {
       icon.classList.add("auto-icon");
-      icon.textContent = "✦";
+      icon.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M3 18h3c2 0 3-2 4-3m4-6c1-2 2-3 4-3h3m-3-3 3 3-3 3"/></svg>';
     } else if (display.flagCode) {
       const image = document.createElement("img");
       image.src = `assets/flags/${display.flagCode}.svg`;
@@ -279,40 +380,73 @@ function renderServerList() {
     const text = document.createElement("div"); text.className = "server-text";
     const name = document.createElement("span"); name.className = "server-name"; name.textContent = display.name;
     const meta = document.createElement("span"); meta.className = "server-meta";
-    meta.textContent = profile.auto
-      ? activeAutoGroup
-        ? `${activeAutoGroup.name.toUpperCase()}${profile.id === AUTO_NO_RU_PROFILE_ID ? " · БЕЗ РФ" : ""} · ${autoCandidates.length} СЕРВ.`
-        : profile.id === AUTO_NO_RU_PROFILE_ID
-          ? `АВТОВЫБОР · БЕЗ РФ · ${autoCandidates.length} СЕРВ.`
-          : "АВТОВЫБОР · ВСЕ СЕРВЕРЫ"
-      : `${profile.protocol.toUpperCase()} / ${profile.transport.toUpperCase()}`;
-    const ping = document.createElement("span");
-    ping.className = "server-ping";
-    const result = pingResults.get(profile.id);
-    if (result === "pending") {
-      ping.textContent = "…";
-      ping.classList.add("pending");
-    } else if (result?.available) {
-      ping.textContent = `${result.latencyMs} мс`;
-      ping.classList.add(result.latencyMs >= 250 ? "critical" : result.latencyMs >= 120 ? "slow" : "good");
-    } else if (result) {
-      ping.textContent = "н/д";
-      ping.classList.add("unavailable");
+    name.title = display.name;
+    if (profile.auto || profile.memberCount) {
+      const count = activeAutoGroup ? autoCandidates.length : (profile.memberCount ?? autoCandidates.length);
+      const strategy = profile.auto ? activeAutoGroup?.name || "По задержке" : xrayStrategyLabel(profile.transport);
+      meta.textContent = `${strategy} · ${count} ${serverNoun[serverCountLabel.select(count)]}`;
     } else {
-      ping.textContent = "—";
+      meta.textContent = profile.protocol === "hysteria" ? "Hysteria2" : `${profile.protocol.toUpperCase()} · ${profile.transport.toUpperCase()}`;
     }
-    if (result && result !== "pending" && arrived.has(profile.id)) ping.classList.add("arrived");
-    text.append(name, meta); card.append(icon, text, ping);
-    card.addEventListener("click", () => {
-      if (requestBusy || currentState === "connecting" || currentState === "disconnecting") return;
+    const ping = document.createElement("span");
+    paintPing(ping, profile.id, false);
+    text.append(name, meta);
+    select.append(icon, text, ping);
+    card.append(select);
+    if (!profile.auto) card.append(favoriteButton(profile, display.name));
+    select.addEventListener("click", () => {
+      if (requestBusy || !["connected","disconnected"].includes(currentState)) return;
       const switching = currentState === "connected" && selectedGroupId !== profile.id;
       if (currentState === "connected" && !switching) return;
+      const previous = selectedGroupId;
       selectedGroupId = profile.id;
-      serverList.querySelectorAll(".server-card").forEach(row => row.classList.toggle("selected", row.dataset.groupId === profile.id));
-      if (switching) void changeConnection("switch");
+      serverList.querySelectorAll(".server-card").forEach(row => {
+        const selected = row.dataset.groupId === profile.id;
+        row.classList.toggle("selected", selected);
+        row.querySelector(".server-select").setAttribute("aria-pressed", String(selected));
+      });
+      updateSelectionNote();
+      if (switching) void changeConnection("switch").then(success => {
+        if (!success && selectedGroupId === profile.id) {
+          selectedGroupId = previous;
+          renderServerList();
+        }
+      });
     });
     serverList.append(card);
   }
+}
+
+function updateSelectionNote() {
+  const selected = serverProfiles.find(item => item.id === selectedGroupId);
+  selectionNote.hidden = !selected || selectedCategory !== "favorites" || favorites.has(selectedGroupId);
+  selectionNote.textContent = selectionNote.hidden ? "" : "Выбран сервер · " + selected.name;
+}
+
+function favoriteButton(profile, name) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "favorite-btn";
+  button.innerHTML = '<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="M12 21 3.8 13C-1 7.8 5 1 10 5l2 1.8L14 5c5-4 11 2.8 6.2 8Z"/></svg>';
+  function sync() {
+    const active = favorites.has(profile.id);
+    button.setAttribute("aria-pressed", String(active));
+    button.setAttribute("aria-label", "Избранное · " + name);
+    button.title = active ? "Убрать из избранного" : "Добавить в избранное";
+  }
+  sync();
+  button.addEventListener("click", () => {
+    toggleFavorite(favorites, profile.id);
+    if (selectedCategory === "favorites") {
+      const row = button.parentElement;
+      const next = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      if (!next) renderServerList();
+      else updateSelectionNote();
+      (next?.querySelector(".favorite-btn") || serverCategoryTabs.querySelector(".active")).focus();
+    } else sync();
+  });
+  return button;
 }
 
 function reducedMotion() {
@@ -370,7 +504,6 @@ function flashPowerError() {
 }
 
 function updateCategoryControl() {
-  serversHeading.textContent = categoryLabels.get(selectedCategory) || "Все серверы";
   for (const tab of serverCategoryTabs.querySelectorAll("[data-server-category]")) {
     const active = tab.dataset.serverCategory === selectedCategory;
     tab.classList.toggle("active", active);
@@ -571,6 +704,8 @@ let reconnectedSession = false;
 function applyState(state) {
   const previousState = currentState;
   currentState = state;
+  document.getElementById("routeResult").textContent = "";
+  document.getElementById("auditResult").textContent = "";
   dashboard.dataset.vpnState = state;
   statusText.textContent = STATUS_LABEL[state] ?? state;
 
@@ -629,11 +764,12 @@ function applyState(state) {
 }
 
 function updatePingButton() {
+  updateConnectionModeControl();
   powerBtn.disabled = requestBusy
     || currentState === "connecting"
     || currentState === "disconnecting"
     || (currentState === "disconnected" && !selectedGroupId);
-  pingBtn.disabled = requestBusy || !["disconnected", "connected"].includes(currentState) || serverProfiles.length === 0;
+  pingBtn.disabled = requestBusy || !["disconnected", "connected"].includes(currentState) || serverProfiles.length === 0 || pingStopping;
   syncSubscriptionBtn.disabled = requestBusy || currentState !== "disconnected";
   manageSubscriptionsBtn.disabled = requestBusy || currentState !== "disconnected";
   groupsMenuItem.disabled = requestBusy || currentState !== "disconnected";
@@ -790,9 +926,13 @@ async function runDiagnostics() {
   diagnosticsRetryBtn.disabled = true;
   updatePingButton();
   try {
-    const autoIds = [AUTO_PROFILE_ID, AUTO_NO_RU_PROFILE_ID].includes(selectedGroupId)
-      ? autoProfilesFor(selectedGroupId).map(item => item.id)
-      : [];
+    const restricted = [AUTO_PROFILE_ID, AUTO_NO_RU_PROFILE_ID].includes(selectedGroupId) && groupStore.activeGroup(groupState);
+    const autoIds = restricted ? autoProfilesFor(selectedGroupId).map(item => item.id) : [];
+    if (restricted && !autoIds.length) {
+      for (const [id] of DIAGNOSTIC_STEPS) setDiagnosticsStep(id, "skip", "Пропущено");
+      renderDiagnosticsVerdict("В группе нет подходящих серверов");
+      return;
+    }
     const reply = await window.vpnApi.diagnose(selectedGroupId, autoIds);
     if (run !== diagnosticsRun) return;
     if (!reply.ok) {
@@ -905,7 +1045,6 @@ function updateDNSControl() {
     dohOption.disabled = !dohSource;
     dohOption.textContent = dohSource ? `DoH · ${dohSource.title || subscriptionStore.displayHost(dohSource.url)}` : "DoH подписки";
   }
-  if (selectedDNS === "subscription-doh" && !dohSource) selectedDNS = writeDNS("cloudflare");
   dnsSelect.value = selectedDNS;
   const provider = dnsProviders.find(item => item.id === selectedDNS) || dnsProviders[0];
   const providerDetail = selectedDNS === "subscription-doh" && dohSource
@@ -922,6 +1061,7 @@ function updateDNSControl() {
   useSubscriptionDohBtn.textContent = !dohSource
     ? "Недоступно"
     : selectedDNS === "subscription-doh" ? "Используется" : "Использовать";
+  document.getElementById("customDohFields").hidden = selectedDNS !== "custom-doh";
   customDnsFields.hidden = selectedDNS !== "custom";
   if (selectedDNS === "custom") {
     const validation = parseCustomDNS(customDNSValue);
@@ -950,7 +1090,7 @@ function updateGeoDataValidation() {
     geoSiteURLInput.removeAttribute("aria-invalid");
     return { geoIPURL: "", geoSiteURL: "", error: "", field: "" };
   }
-  const rules = routingDomainsValue.split(/\s+/).map(item => item.trim()).filter(Boolean);
+  const rules = routingDomainsValue.split(/[,\s]+/).map(item => item.trim()).filter(Boolean);
   const validation = validateGeoDataSources(rules, geoIPURLValue, geoSiteURLValue);
   geoDataError.textContent = validation.error;
   geoIPURLInput.toggleAttribute("aria-invalid", validation.field === "geoip");
@@ -1087,7 +1227,7 @@ function renderGroupHosts(group) {
     const name = document.createElement("strong");
     name.textContent = `${display.flag ? `${display.flag} ` : ""}${display.name}`;
     const meta = document.createElement("small");
-    meta.textContent = `${profile.protocol.toUpperCase()} / ${profile.transport.toUpperCase()}`;
+    meta.textContent = profile.memberCount ? xrayStrategyLabel(profile.transport) : `${profile.protocol.toUpperCase()} / ${profile.transport.toUpperCase()}`;
     copy.append(name, meta);
     label.append(checkbox, copy);
     checkbox.addEventListener("change", () => {
@@ -1159,9 +1299,12 @@ function isRussianRendererProfile(profile) {
   const display = serverFlagAndName(profile?.name);
   if (display.flagCode === "ru" || String(profile?.name || "").includes("🇷🇺")) return true;
   return String(display.name || "").normalize("NFKC").toLocaleLowerCase("ru-RU")
-    .split(/\s+/)
-    .map(part => part.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, ""))
+    .split(/[^\p{L}]+/u)
     .some(part => ["ru", "rus", "russia", "россия", "рф"].includes(part));
+}
+
+function xrayStrategyLabel(strategy) {
+  return { leastping: "По задержке", leastload: "По нагрузке", random: "Случайный выбор", roundrobin: "По очереди" }[strategy] || "Автовыбор";
 }
 
 function autoProfilesFor(autoId) {
@@ -1206,16 +1349,19 @@ async function changeConnection(action = "toggle") {
   if (action === "switch" && currentState !== "connected") return;
   if (!serverProfiles.length) { statusText.textContent = "Сначала добавьте подписку"; return; }
   const disconnecting = action === "disconnect" || (action === "toggle" && (currentState === "connected" || currentState === "reconnecting"));
-  if (!disconnecting && selectedConnectionMode === "proxy" && killSwitchEnabled) {
-    statusText.textContent = "Kill Switch работает только в режиме TUN";
+  if (!disconnecting && killSwitchEnabled && (selectedConnectionMode === "proxy" || selectedRoutingMode !== "full")) {
+    statusText.textContent = "Kill Switch требует TUN и весь трафик через VPN";
     openSettings();
+    killSwitchToggle.focus();
     return;
   }
   const switching = action === "switch";
   const selectedIsAuto = !disconnecting && [AUTO_PROFILE_ID, AUTO_NO_RU_PROFILE_ID].includes(selectedGroupId);
   const selectedAutoGroup = selectedIsAuto ? groupStore.activeGroup(groupState) : null;
-  const selectedAutoProfileIds = selectedIsAuto ? autoProfilesFor(selectedGroupId).map(profile => profile.id) : [];
-  if (selectedIsAuto && !selectedAutoProfileIds.length) {
+  const candidates = selectedIsAuto ? autoProfilesFor(selectedGroupId) : [];
+  // An empty restriction means all servers to Go. The backend applies the no-RU filter.
+  const selectedAutoProfileIds = selectedAutoGroup ? candidates.map(profile => profile.id) : [];
+  if (selectedIsAuto && !candidates.length) {
     statusText.textContent = selectedAutoGroup
       ? `В группе «${selectedAutoGroup.name}» нет подходящих серверов`
       : "Для этого режима Auto нет подходящих серверов";
@@ -1223,7 +1369,17 @@ async function changeConnection(action = "toggle") {
     return;
   }
   let customDNSServers = [];
-  const subscriptionDoh = subscriptionStore.activeItems(subscriptionState).find(item => item.dnsDoh)?.dnsDoh || "";
+  let network;
+  if (!disconnecting) {
+    try { network = networkSettings(); }
+    catch (error) {
+      openSettings();
+      networkError.textContent = statusText.textContent = error.message;
+      networkError.scrollIntoView({ block: "center" });
+      return;
+    }
+  }
+  const subscriptionDoh = selectedDNS === "custom-doh" ? netInputs.customDoh.value.trim() : subscriptionStore.activeItems(subscriptionState).find(item => item.dnsDoh)?.dnsDoh || "";
   if (!disconnecting && selectedDNS === "subscription-doh" && !subscriptionDoh) {
     statusText.textContent = "В выбранной подписке нет корректного dns-doh";
     openSettings();
@@ -1241,7 +1397,7 @@ async function changeConnection(action = "toggle") {
     customDNSServers = validation.servers;
   }
   // One rule per line: program paths in app: rules may contain spaces.
-  const directDomains = routingDomainsValue.split(/\r?\n/).map(item => item.trim()).filter(Boolean);
+  const directDomains = selectedRoutingMode === "full" ? [] : routingDomainsValue.split(/\r?\n/).map(item => item.trim()).filter(Boolean);
   const geoData = disconnecting
     ? { geoIPURL: "", geoSiteURL: "", error: "", field: "" }
     : updateGeoDataValidation();
@@ -1263,8 +1419,8 @@ async function changeConnection(action = "toggle") {
     const reply = disconnecting
       ? await window.vpnApi.disconnect()
       : switching
-        ? await window.vpnApi.switchServer(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled)
-        : await window.vpnApi.connect(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled);
+        ? await window.vpnApi.switchServer(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network)
+        : await window.vpnApi.connect(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network);
     if (!reply.ok) {
       statusText.textContent = reply.error;
       if (!disconnecting) flashPowerError();
@@ -1272,6 +1428,7 @@ async function changeConnection(action = "toggle") {
       setConnectedLocation(reply.result);
       void loadProtectedIp();
     }
+    return reply.ok;
   } catch { statusText.textContent = "Не удалось связаться с ядром"; }
   finally {
     requestBusy = false;
@@ -1285,33 +1442,70 @@ async function changeConnection(action = "toggle") {
 
 powerBtn.addEventListener("click", () => void changeConnection("toggle"));
 
+function receivePingBatch({ run, samples }) {
+  if (run !== pingRun || !pingBusy || pingStopping || requestBusy || !Array.isArray(samples)) return;
+  const changed = new Set();
+  for (const result of samples) {
+    if (pingResults.get(result.id) !== "pending") continue;
+    pingResults.set(result.id, result);
+    changed.add(result.id);
+  }
+  if (!changed.size) return;
+  for (const row of serverList.querySelectorAll(".server-card")) {
+    const id = row.dataset.groupId;
+    if (changed.has(id)) paintPing(row.querySelector(".server-ping"), id, true);
+  }
+}
+
 async function runPingTest() {
-  if (requestBusy || !["disconnected", "connected"].includes(currentState) || serverProfiles.length === 0) return;
-  requestBusy = true;
-  powerBtn.disabled = true;
+  if (pingBusy && !pingStopping) {
+    const run = pingRun;
+    pingStopping = true;
+    updatePingButton();
+    const reply = await window.vpnApi.stopPing(run);
+    if (!reply.ok && pingBusy && pingRun === run) {
+      pingStopping = false;
+      statusText.textContent = reply.error;
+      updatePingButton();
+    }
+    return;
+  }
+  if (pingBusy || requestBusy || !["disconnected", "connected"].includes(currentState) || serverProfiles.length === 0) return;
+  pingBusy = true;
+  pingRun = (pingRun + 1) >>> 0 || 1;
+  const previous = new Map(pingResults);
+  const profiles = serverProfiles;
+  updatePingMethodControl();
   pingBtn.classList.add("testing");
   for (const profile of serverProfiles) pingResults.set(profile.id, "pending");
-  renderServerList();
+  refreshPingRows();
   updatePingButton();
   const pingLabel = selectedPingMethod === "tcp" ? "TCP" : `HTTP ${selectedPingMethod.toUpperCase()}`;
   statusText.textContent = `Проверяем ${pingLabel}-пинг серверов…`;
   try {
-    const reply = await window.vpnApi.ping(selectedPingMethod);
+    const reply = await window.vpnApi.ping(selectedPingMethod, pingRun);
+    if (profiles !== serverProfiles || requestBusy) return;
     if (!reply.ok) throw new Error(reply.error);
     for (const result of reply.result) pingResults.set(result.id, result);
-    refreshAutoPingForGroup();
-    arrivedPingIds = new Set(serverProfiles.map(profile => profile.id));
-    renderServerList();
-    const realResults = reply.result.filter(result => !serverProfiles.find(profile => profile.id === result.id)?.auto);
+    if (groupStore.activeGroup(groupState)) refreshAutoPingForGroup();
+
+    const realResults = reply.result.filter(result => ![AUTO_PROFILE_ID, AUTO_NO_RU_PROFILE_ID].includes(result.id));
     const available = realResults.filter(result => result.available).length;
     statusText.textContent = `${pingLabel}-пинг проверен: ${available} из ${realResults.length} доступны`;
   } catch (error) {
-    for (const profile of serverProfiles) pingResults.delete(profile.id);
-    renderServerList();
-    statusText.textContent = error.message || "Не удалось проверить задержку";
+    if (!requestBusy && profiles === serverProfiles) statusText.textContent = error.message || "Не удалось проверить задержку";
   } finally {
-    requestBusy = false;
-    powerBtn.disabled = false;
+    pingBusy = false;
+    pingStopping = false;
+    updatePingMethodControl();
+    if (profiles === serverProfiles) {
+      for (const { id } of profiles) {
+        if (pingResults.get(id) !== "pending") continue;
+        if (previous.has(id)) pingResults.set(id, previous.get(id));
+        else pingResults.delete(id);
+      }
+      refreshPingRows();
+    }
     pingBtn.classList.remove("testing");
     updatePingButton();
   }
@@ -1319,6 +1513,7 @@ async function runPingTest() {
 
 pingBtn.addEventListener("click", runPingTest);
 
+window.vpnApi.onPing(receivePingBatch);
 window.vpnApi.onStateChange(applyPushedState);
 window.vpnApi.onProfileChange(applyAutoProfileChange);
 window.vpnApi.onTraffic(applyTraffic);
@@ -1427,8 +1622,8 @@ function updatePingMethodControl() {
   const method = pingMethods.find(item => item.id === selectedPingMethod) || pingMethods[0];
   pingMethodDescription.textContent = method.detail;
   const label = method.id === "tcp" ? "TCP-пинг" : `HTTP ${method.id.toUpperCase()}-пинг`;
-  pingBtn.setAttribute("aria-label", `Измерить ${label} серверов`);
-  pingBtn.title = `Измерить ${label}`;
+  pingBtn.title = pingBusy ? "Остановить проверку" : `Измерить ${label}`;
+  pingBtn.setAttribute("aria-label", pingBtn.title);
 }
 function validSubscriptionUrl(value) {
   return subscriptionStore.validURL(value);
@@ -1481,7 +1676,8 @@ function applyImportedProfiles(imported, previousSelection = selectedGroupId) {
 async function requestSubscriptionList(state, trigger) {
   const urls = state.items.map(item => item.url);
   if (!urls.length) throw new Error("Сначала добавьте подписку");
-  const reply = await window.vpnApi.importSubscriptions(urls, trigger);
+  const filters = state.items.map(item => item.excludeDuplicates === true);
+  const reply = await window.vpnApi.importSubscriptions(urls, trigger, filters);
   if (!reply.ok) throw new Error(reply.error);
   return normalizeImportResult(reply.result);
 }
@@ -1538,7 +1734,7 @@ async function importSubscription(trigger = "manual") {
       editingSubscriptionId = importedItem.id;
       updateDNSControl();
     }
-    if (imported?.skipped > 0) statusText.textContent = `Подписка загружена · пропущено неподдерживаемых: ${imported.skipped}`;
+    if (imported?.skipped > 0) statusText.textContent = `Подписка загружена · пропущено: ${imported.skipped}`;
     subscriptionSyncSucceeded();
     await openDashboard();
     void loadDirectIp();
@@ -1680,6 +1876,7 @@ function renderSubscriptionManager() {
     ? (edited.id === subscriptionState.activeId ? "В списке серверов показана только эта подписка" : "Серверы этой подписки входят в общий список")
     : "Добавьте HTTPS-ссылку";
   managedSubscriptionUrl.value = edited?.url || "";
+  excludeDuplicates.checked = edited?.excludeDuplicates === true;
   managedSubscriptionUrl.removeAttribute("aria-invalid");
   managedSubscriptionError.textContent = "";
   const hasMetadata = Boolean(edited?.supportUrl || edited?.dnsDoh);
@@ -1714,6 +1911,7 @@ async function closeSubscriptions() {
 
 function setSubscriptionEditorBusy(busy) {
   managedSubscriptionUrl.disabled = busy;
+  excludeDuplicates.disabled = busy;
   saveSubscriptionBtn.disabled = busy;
   removeSubscriptionBtn.disabled = busy;
   addSubscriptionBtn.disabled = busy || subscriptionState.items.length >= subscriptionStore.maxSubscriptions;
@@ -1761,8 +1959,8 @@ async function saveManagedSubscription() {
   const value = managedSubscriptionUrl.value.trim();
   const edited = currentEditedSubscription();
   const changed = edited
-    ? subscriptionStore.updateItem(subscriptionState, edited.id, value)
-    : subscriptionStore.addItem(subscriptionState, value);
+    ? subscriptionStore.updateItem(subscriptionState, edited.id, value, excludeDuplicates.checked)
+    : subscriptionStore.addItem(subscriptionState, value, excludeDuplicates.checked);
   if (changed.error) {
     managedSubscriptionError.textContent = changed.error;
     managedSubscriptionUrl.setAttribute("aria-invalid", "true");
@@ -1781,8 +1979,9 @@ async function saveManagedSubscription() {
       ? activeSubscriptionState(changed.state)
       : { items: changed.state.items.filter(item => item.id === changedId) };
     const sourceIndex = changed.state.activeId ? 0 : changed.state.items.findIndex(item => item.id === changedId);
-    // A new link has no saved copy, so it is downloaded; the others stay cached.
-    const imported = await requestSubscriptionList(requestedState, edited ? "manual" : "cache");
+    // A filter change can reuse the raw feed even when the source is offline.
+    const filterOnly = edited?.url === value && edited.excludeDuplicates !== excludeDuplicates.checked;
+    const imported = await requestSubscriptionList(requestedState, edited && !filterOnly ? "manual" : "cache");
     const sourceError = imported.sources?.find(source => source.index === sourceIndex)?.error;
     if (sourceError) throw new Error(sourceError);
     if (changedIsVisible) applyImportedProfiles(imported);
@@ -1908,15 +2107,20 @@ sortMenu.addEventListener("click", event => {
 });
 serverCategoryTabs.addEventListener("click", event => {
   const tab = event.target.closest("[data-server-category]");
-  if (!tab || !categoryLabels.has(tab.dataset.serverCategory)) return;
+  if (!tab) return;
   selectedCategory = tab.dataset.serverCategory;
   updateCategoryControl();
   revealNextRender = true;
   renderServerList();
   updatePingButton();
-  if (currentState === "disconnected" && !requestBusy) {
-    statusText.textContent = selectedGroupId ? STATUS_LABEL.disconnected : "В этой категории пока нет серверов";
-  }
+});
+serverCategoryTabs.addEventListener("keydown", event => {
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const tabs = serverCategoryTabs.querySelectorAll("[role=tab]");
+  const tab = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs[1] : serverCategoryTabs.querySelector("[role=tab]:not(.active)");
+  tab.focus();
+  tab.click();
 });
 logsMenuItem.addEventListener("click", openLogs);
 diagnosticsMenuItem.addEventListener("click", openDiagnostics);
@@ -2004,14 +2208,17 @@ autoReconnectToggle.addEventListener("change", () => {
   autoReconnectEnabled = writeAutoReconnect(autoReconnectToggle.checked);
 });
 function updateConnectionModeControl() {
-  connectionModeSelect.value = selectedConnectionMode;
+  for (const input of connectionModeSelect.querySelectorAll("input")) {
+    input.checked = input.value === selectedConnectionMode;
+    input.disabled = currentState !== "disconnected" || requestBusy;
+  }
   const mode = connectionModes.find(item => item.id === selectedConnectionMode) || connectionModes[0];
-  connectionModeDescription.textContent = mode.detail;
-  const note = document.querySelector(".demo-note");
-  if (note) note.textContent = selectedConnectionMode === "proxy" ? "Системный прокси · Windows" : "TUN · Windows";
+  connectionModeDescription.textContent = currentState === "disconnected"
+    ? mode.detail : "Чтобы сменить режим, сначала отключитесь";
+  serversHeading.textContent = mode.name;
 }
-connectionModeSelect.addEventListener("change", () => {
-  selectedConnectionMode = writeConnectionMode(connectionModeSelect.value);
+connectionModeSelect.addEventListener("change", event => {
+  selectedConnectionMode = writeConnectionMode(event.target.value);
   updateConnectionModeControl();
 });
 routingModeSelect.addEventListener("change", () => {
@@ -2185,12 +2392,6 @@ killSwitchToggle.checked = killSwitchEnabled;
 pingOnOpenToggle.checked = pingOnOpenEnabled;
 closeToTrayToggle.checked = closeToTrayEnabled;
 autoReconnectToggle.checked = autoReconnectEnabled;
-for (const mode of connectionModes) {
-  const option = document.createElement("option");
-  option.value = mode.id;
-  option.textContent = mode.name;
-  connectionModeSelect.append(option);
-}
 updateConnectionModeControl();
 void window.vpnApi.setCloseToTray(closeToTrayEnabled);
 dashboard.dataset.vpnState = currentState;

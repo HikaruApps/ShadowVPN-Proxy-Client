@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde_json::{json, Value};
-use shadowvpn::backend::{terminate_stale_cores, Backend};
+use shadowvpn::backend::Backend;
 use shadowvpn::settings::{valid_https_endpoint, validate_dns_request};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -13,7 +13,11 @@ use tauri::{
 };
 use tauri_plugin_updater::UpdaterExt;
 
-const AUTOSTART_TASK_NAME: &str = "ShadowVPN Auto Start";
+const AUTOSTART_TASK_NAME: &str = if cfg!(feature = "service-client") {
+    "ShadowVPN Service UI"
+} else {
+    "ShadowVPN Auto Start"
+};
 
 type Spawner = Box<dyn Fn() -> Result<Arc<Backend>, String> + Send + Sync>;
 
@@ -130,6 +134,7 @@ async fn vpn_import(
 #[tauri::command]
 async fn vpn_import_many(
     urls: Vec<String>,
+    exclude_duplicates: Option<Vec<bool>>,
     reason: Option<String>,
     service: State<'_, Service>,
 ) -> Result<Value, String> {
@@ -150,7 +155,16 @@ async fn vpn_import_many(
         Some("cache") => "cache",
         _ => "manual",
     };
-    call(&service, "importMany", json!({"urls":urls,"reason":reason})).await
+    let filters = exclude_duplicates.unwrap_or_default();
+    if !filters.is_empty() && filters.len() != urls.len() {
+        return Err("Проверьте настройки подписок".into());
+    }
+    call(
+        &service,
+        "importMany",
+        json!({"urls":urls,"reason":reason,"excludeDuplicates":filters}),
+    )
+    .await
 }
 #[tauri::command]
 fn vpn_open_url(url: String) -> Result<(), String> {
@@ -190,8 +204,10 @@ async fn vpn_connect(
     replace_current: Option<bool>,
     connection_mode: Option<String>,
     auto_reconnect: Option<bool>,
+    network: Option<Value>,
     service: State<'_, Service>,
 ) -> Result<Value, String> {
+    let network = shadowvpn::settings::validate_network(network)?;
     let connection_mode = match connection_mode.as_deref() {
         Some("proxy") => "proxy",
         _ => "tun",
@@ -243,10 +259,42 @@ async fn vpn_connect(
     call(
         &service,
         method,
-        json!({"profileId":profile_id,"dns":dns,"dnsServers":dns_servers,"dnsDoh":dns_doh,"fragmentation":fragmentation.unwrap_or(false),"killSwitch":kill_switch.unwrap_or(false),"autoProfileIds":auto_profile_ids,"routeMode":route_mode,"directDomains":direct_domains,"geoIpUrl":geo_ip_url,"geoSiteUrl":geo_site_url,"connectionMode":connection_mode,"autoReconnect":auto_reconnect.unwrap_or(true)}),
+        json!({"network":network,"profileId":profile_id,"dns":dns,"dnsServers":dns_servers,"dnsDoh":dns_doh,"fragmentation":fragmentation.unwrap_or(false),"killSwitch":kill_switch.unwrap_or(false),"autoProfileIds":auto_profile_ids,"routeMode":route_mode,"directDomains":direct_domains,"geoIpUrl":geo_ip_url,"geoSiteUrl":geo_site_url,"connectionMode":connection_mode,"autoReconnect":auto_reconnect.unwrap_or(true)}),
     )
     .await
 }
+#[tauri::command]
+async fn vpn_route_check(host: String, service: State<'_, Service>) -> Result<Value, String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err("Введите домен или IP".into());
+    }
+    call(&service, "routeCheck", json!({"data": host})).await
+}
+
+#[tauri::command]
+async fn vpn_network_audit(service: State<'_, Service>) -> Result<Value, String> {
+    call(&service, "networkAudit", json!({})).await
+}
+
+#[tauri::command]
+async fn vpn_prepare_geo(
+    route_mode: String,
+    direct_domains: Vec<String>,
+    geo_ip_url: Option<String>,
+    geo_site_url: Option<String>,
+    service: State<'_, Service>,
+) -> Result<Value, String> {
+    if direct_domains.len() > 512
+        || direct_domains.iter().any(|d| d.len() > 255)
+        || !["bypass", "proxy_only"].contains(&route_mode.as_str())
+    {
+        return Err("Проверьте правила маршрутизации".into());
+    }
+    let ip = validate_geodata_url(geo_ip_url, "GeoIP")?;
+    let site = validate_geodata_url(geo_site_url, "GeoSite")?;
+    query(&service,"prepareGeo",json!({"routeMode":route_mode,"directDomains":direct_domains,"geoIpUrl":ip,"geoSiteUrl":site})).await
+}
+
 #[tauri::command]
 async fn vpn_disconnect(service: State<'_, Service>) -> Result<Value, String> {
     call(&service, "disconnect", json!({})).await
@@ -254,6 +302,7 @@ async fn vpn_disconnect(service: State<'_, Service>) -> Result<Value, String> {
 #[tauri::command]
 async fn vpn_ping(
     ping_method: Option<String>,
+    ping_run: Option<u32>,
     service: State<'_, Service>,
 ) -> Result<Value, String> {
     let ping_method = match ping_method.as_deref() {
@@ -261,7 +310,16 @@ async fn vpn_ping(
         Some("get") => "get",
         _ => "tcp",
     };
-    call(&service, "ping", json!({"pingMethod":ping_method})).await
+    query(
+        &service,
+        "ping",
+        json!({"pingMethod":ping_method,"pingRun":ping_run.unwrap_or(0)}),
+    )
+    .await
+}
+#[tauri::command]
+async fn vpn_stop_ping(ping_run: u32, service: State<'_, Service>) -> Result<Value, String> {
+    query(&service, "stopPing", json!({"pingRun":ping_run})).await
 }
 /// The subscription list (its links are access keys) is kept by the core,
 /// sealed with DPAPI, instead of WebView localStorage.
@@ -314,6 +372,9 @@ async fn vpn_check_update(
     app: tauri::AppHandle,
     updating: State<'_, Updating>,
 ) -> Result<Value, String> {
+    if cfg!(feature = "service-client") {
+        return Err("Обновите клиент и службу Windows вместе вручную".into());
+    }
     let _guard = begin_update(&updating)?;
     let current_version = app.package_info().version.to_string();
     let update = app
@@ -341,6 +402,9 @@ async fn vpn_install_update(
     service: State<'_, Service>,
     updating: State<'_, Updating>,
 ) -> Result<(), String> {
+    if cfg!(feature = "service-client") {
+        return Err("Обновите клиент и службу Windows вместе вручную".into());
+    }
     let _guard = begin_update(&updating)?;
     let backend = service.peek()?;
     let exit_app = app.clone();
@@ -409,7 +473,11 @@ fn vpn_set_autostart(enabled: bool) -> Result<bool, String> {
                     "/TR",
                     &command,
                     "/RL",
-                    "HIGHEST",
+                    if cfg!(feature = "service-client") {
+                        "LIMITED"
+                    } else {
+                        "HIGHEST"
+                    },
                     "/F",
                 ])
                 .output()
@@ -498,6 +566,40 @@ fn request_restart(app: tauri::AppHandle) {
     request_shutdown(app, true);
 }
 
+// Tauri reads only the first ICO frame (16px). Supply native raster sizes
+// for the tray and title bar instead of upscaling that frame at high DPI.
+fn small_icon(scale: f64) -> tauri::image::Image<'static> {
+    match (16.0 * scale).round() as u32 {
+        0..=16 => tauri::include_image!("icons/16x16.png"),
+        17..=20 => tauri::include_image!("icons/20x20.png"),
+        21..=24 => tauri::include_image!("icons/24x24.png"),
+        25..=32 => tauri::include_image!("icons/32x32.png"),
+        _ => tauri::include_image!("icons/64x64.png"),
+    }
+}
+
+#[cfg(windows)]
+fn set_taskbar_icon(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::{
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{LoadIconW, SendMessageW, ICON_BIG, WM_SETICON},
+    };
+    let Ok(hwnd) = window.hwnd() else { return };
+    // Tauri/tao set ICON_SMALL only. LoadIconW selects the system large
+    // size from tauri-build's multi-resolution resource (ID 32512).
+    // SAFETY: the live window and the shared icon belong to this process.
+    // LoadIconW keeps the resource alive until the module unloads.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if !module.is_null() {
+            let icon = LoadIconW(module, 32512usize as *const u16);
+            if !icon.is_null() {
+                SendMessageW(hwnd.0, WM_SETICON, ICON_BIG as usize, icon as isize);
+            }
+        }
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -531,7 +633,7 @@ fn main() {
                     &quit_item,
                 ],
             )?;
-            let mut tray_builder = TrayIconBuilder::new()
+            let tray_builder = TrayIconBuilder::new()
                 .tooltip("ShadowVPN")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
@@ -557,10 +659,13 @@ fn main() {
                         show_main_window(tray.app_handle());
                     }
                 });
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+            let tray_scale = app.primary_monitor()?.map_or(1.0, |m| m.scale_factor());
+            tray_builder.icon(small_icon(tray_scale)).build(app)?;
+            if let Some(window) = app.get_webview_window("main") {
+                window.set_icon(small_icon(window.scale_factor()?))?;
+                #[cfg(windows)]
+                set_taskbar_icon(&window);
             }
-            tray_builder.build(app)?;
             if std::env::args().any(|argument| argument == "--hidden") {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
@@ -582,10 +687,10 @@ fn main() {
             let connect_menu_item = connect_item.clone();
             let disconnect_menu_item = disconnect_item.clone();
             let spawner: Spawner = Box::new(move || {
-                terminate_stale_cores(&executable);
                 let state_handle = handle.clone();
                 let profile_handle = handle.clone();
                 let traffic_handle = handle.clone();
+                let ping_handle = handle.clone();
                 let log_handle = handle.clone();
                 let exit_handle = handle.clone();
                 let connect_menu_item = connect_menu_item.clone();
@@ -603,6 +708,9 @@ fn main() {
                     },
                     move |traffic| {
                         let _ = traffic_handle.emit("vpn:traffic", traffic);
+                    },
+                    move |progress| {
+                        let _ = ping_handle.emit("vpn:ping", progress);
                     },
                     move |line| {
                         let _ = log_handle.emit("vpn:log", line);
@@ -628,6 +736,10 @@ fn main() {
             vpn_connect,
             vpn_disconnect,
             vpn_ping,
+            vpn_stop_ping,
+            vpn_route_check,
+            vpn_network_audit,
+            vpn_prepare_geo,
             vpn_public_ip,
             vpn_diagnose,
             vpn_vault_load,
@@ -643,6 +755,9 @@ fn main() {
             vpn_clear_logs
         ])
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+                let _ = window.set_icon(small_icon(*scale_factor));
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 if !app.state::<Closing>().finished.load(Ordering::Acquire) {

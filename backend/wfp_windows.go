@@ -250,7 +250,10 @@ func addWFPFilter(engine uintptr, providerKey, sublayerKey windows.GUID, name st
 	err = wfpCall("FwpmFilterAdd0", procFilterAdd, engine, uintptr(unsafe.Pointer(&filter)), 0, uintptr(unsafe.Pointer(&id)))
 	runtime.KeepAlive(filter)
 	runtime.KeepAlive(conditions)
-	return err
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
 }
 
 func currentProcessAppID() (*wfpByteBlob, error) {

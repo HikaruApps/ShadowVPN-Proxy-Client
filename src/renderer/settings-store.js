@@ -31,6 +31,7 @@
     Object.freeze({ id: "google", name: "Google", detail: "8.8.8.8" }),
     Object.freeze({ id: "quad9", name: "Quad9", detail: "с блокировкой угроз" }),
     Object.freeze({ id: "subscription-doh", name: "DoH подписки", detail: "из заголовка dns-doh" }),
+    Object.freeze({ id: "custom-doh", name: "Свой DoH", detail: "DNS через HTTPS" }),
     Object.freeze({ id: "custom", name: "Свой DNS", detail: "IPv4 или IPv6" }),
   ]);
 
@@ -174,8 +175,8 @@
   const writeAutoReconnect = (value, storage = window.localStorage) => writeFlag(autoReconnectStorageKey, value, storage);
 
   const connectionModes = Object.freeze([
-    Object.freeze({ id: "tun", name: "TUN — весь трафик", detail: "Виртуальный адаптер: через VPN идут все программы" }),
-    Object.freeze({ id: "proxy", name: "Системный прокси", detail: "Через VPN идут браузеры и программы, учитывающие прокси Windows" }),
+    Object.freeze({ id: "tun", name: "TUN", detail: "Виртуальный адаптер для всех программ" }),
+    Object.freeze({ id: "proxy", name: "Системный прокси", detail: "Только для программ, использующих прокси Windows" }),
   ]);
   function readConnectionMode(storage = window.localStorage) {
     try { return storage.getItem(connectionModeStorageKey) === "proxy" ? "proxy" : "tun"; }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,15 +23,20 @@ import (
 	"golang.org/x/net/idna"
 )
 
+const maxSubscriptionHosts = 500
+
 type Profile struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Protocol  string         `json:"protocol"`
-	Transport string         `json:"transport"`
-	Auto      bool           `json:"auto,omitempty"`
-	Address   string         `json:"-"`
-	Port      int            `json:"-"`
-	Outbound  map[string]any `json:"-"`
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Protocol    string         `json:"protocol"`
+	Transport   string         `json:"transport"`
+	Auto        bool           `json:"auto,omitempty"`
+	MemberCount int            `json:"memberCount,omitempty"`
+	Members     []Profile      `json:"-"`
+	Address     string         `json:"-"`
+	Port        int            `json:"-"`
+	Outbound    map[string]any `json:"-"`
+	duplicateOf string
 }
 
 func newProfile(name string, out map[string]any) Profile {
@@ -327,22 +333,43 @@ type subscriptionFetchResult struct {
 	err      error
 }
 
-func mergeSubscriptionProfiles(profileSets ...[]Profile) []Profile {
-	seen := make(map[string]struct{})
-	var merged []Profile
-	for _, profiles := range profileSets {
-		for _, profile := range profiles {
-			if _, exists := seen[profile.ID]; exists {
-				continue
-			}
-			seen[profile.ID] = struct{}{}
-			merged = append(merged, profile)
+// Preserve the original ID for the first occurrence (existing favorites).
+// Copies need distinct, repeatable IDs for selection, ping and favorites.
+type profileOccurrences map[string]int
+
+func (seen profileOccurrences) assign(profiles []Profile) {
+	for i := range profiles {
+		profile := &profiles[i]
+		key := profile.connectionID()
+		if n := seen[key]; n > 0 {
+			profile.duplicateOf = key
+			sum := sha256.Sum256([]byte(fmt.Sprintf("copy:%s:%d", key, n)))
+			profile.ID = hex.EncodeToString(sum[:12])
 		}
+		seen[key]++
 	}
-	return merged
 }
 
-func fetchSubscriptions(ctx context.Context, addresses []string, preferCache bool, logf subscriptionLogf) ([]Profile, []subscriptionSourceStatus, int, error) {
+func (p Profile) connectionID() string {
+	if p.duplicateOf != "" {
+		return p.duplicateOf
+	}
+	return p.ID
+}
+
+func uniqueProfiles(profiles []Profile) []Profile {
+	seen := make(map[string]bool)
+	var unique []Profile
+	for _, p := range profiles {
+		if key := p.connectionID(); !seen[key] {
+			unique = append(unique, p)
+			seen[key] = true
+		}
+	}
+	return unique
+}
+
+func fetchSubscriptions(ctx context.Context, addresses []string, excludeDuplicates []bool, preferCache bool, logf subscriptionLogf) ([]Profile, []subscriptionSourceStatus, int, error) {
 	results := make([]subscriptionFetchResult, len(addresses))
 	var wait sync.WaitGroup
 	for index, address := range addresses {
@@ -355,12 +382,19 @@ func fetchSubscriptions(ctx context.Context, addresses []string, preferCache boo
 	}
 	wait.Wait()
 
-	sets := make([][]Profile, 0, len(results))
+	var merged []Profile
+	seen := make(profileOccurrences)
 	statuses := make([]subscriptionSourceStatus, 0, len(results))
 	totalSkipped := 0
 	successful := 0
 	firstError := ""
 	for _, result := range results {
+		// Count even hidden copies so changing one subscription's filter
+		// never reassigns the favorites of a later source.
+		seen.assign(result.profiles)
+		if result.index < len(excludeDuplicates) && excludeDuplicates[result.index] {
+			result.profiles = uniqueProfiles(result.profiles)
+		}
 		status := subscriptionSourceStatus{Index: result.index, Profiles: len(result.profiles), Skipped: result.skipped, Metadata: result.metadata, Cached: result.cached}
 		if result.err != nil {
 			status.Error = result.err.Error()
@@ -369,7 +403,7 @@ func fetchSubscriptions(ctx context.Context, addresses []string, preferCache boo
 			}
 		} else {
 			successful++
-			sets = append(sets, result.profiles)
+			merged = append(merged, result.profiles...)
 			totalSkipped += result.skipped
 		}
 		statuses = append(statuses, status)
@@ -380,7 +414,7 @@ func fetchSubscriptions(ctx context.Context, addresses []string, preferCache boo
 		}
 		return nil, statuses, 0, errors.New(firstError)
 	}
-	return mergeSubscriptionProfiles(sets...), statuses, totalSkipped, nil
+	return merged, statuses, totalSkipped, nil
 }
 func parseSubscription(b []byte) ([]Profile, error) {
 	return parseSubscriptionWithStats(b, nil)
@@ -388,118 +422,156 @@ func parseSubscription(b []byte) ([]Profile, error) {
 
 func parseSubscriptionWithStats(b []byte, skippedUnsupported *int) ([]Profile, error) {
 	s := strings.TrimSpace(strings.TrimPrefix(string(b), "\ufeff"))
-	profiles := []Profile{}
-	if strings.HasPrefix(s, "[") || strings.HasPrefix(s, "{") {
-		var items []map[string]any
-		if strings.HasPrefix(s, "[") {
-			if json.Unmarshal([]byte(s), &items) != nil {
-				return nil, errors.New("Некорректный JSON")
-			}
-		} else {
-			var item map[string]any
-			if json.Unmarshal([]byte(s), &item) != nil {
-				return nil, errors.New("Некорректный JSON")
-			}
-			items = append(items, item)
+	if !strings.HasPrefix(s, "[") && !strings.HasPrefix(s, "{") && !strings.Contains(s, "://") {
+		decoded, err := decodeBase64(s)
+		if err != nil {
+			return nil, errors.New("Формат подписки не распознан")
 		}
-		for _, item := range items {
-			if profile, ok := profileFromXrayJSON(item); ok {
-				profiles = append(profiles, profile)
-			} else if skippedUnsupported != nil {
-				(*skippedUnsupported)++
+		s = strings.TrimSpace(strings.TrimPrefix(string(decoded), "\ufeff"))
+	}
+	var profiles []Profile
+	endpoints := 0
+	add := func(p Profile) {
+		endpoints += max(1, p.MemberCount)
+		profiles = append(profiles, p)
+	}
+	skip := func() {
+		if skippedUnsupported != nil {
+			(*skippedUnsupported)++
+		}
+	}
+	addLink := func(link string) {
+		if endpoints > maxSubscriptionHosts {
+			return
+		}
+		profile, err := parseURI(link)
+		if err != nil {
+			skip()
+			return
+		}
+		if ip := net.ParseIP(strings.TrimSpace(profile.Address)); ip == nil || !ip.IsUnspecified() {
+			add(profile)
+		}
+	}
+	if strings.HasPrefix(s, "[") || strings.HasPrefix(s, "{") {
+		var data any
+		if json.Unmarshal([]byte(s), &data) != nil {
+			return nil, errors.New("Некорректный JSON")
+		}
+		items, array := data.([]any)
+		if !array {
+			items = []any{data}
+		}
+		for _, raw := range items {
+			if endpoints > maxSubscriptionHosts {
+				break
+			}
+			if link, ok := raw.(string); ok {
+				addLink(strings.TrimSpace(link))
+				continue
+			}
+			item, _ := raw.(map[string]any)
+			for _, p := range profilesFromXrayJSON(item, skip) {
+				add(p)
 			}
 		}
 	} else {
-		if !strings.Contains(s, "://") {
-			decoded, e := decodeBase64(s)
-			if e != nil {
-				return nil, errors.New("Формат подписки не распознан")
-			}
-			s = string(decoded)
-		}
-		for _, line := range strings.Fields(s) {
-			if strings.HasPrefix(line, "#") {
+		// Split at link boundaries, preserving spaces in unescaped display names.
+		for _, line := range strings.Split(strings.ReplaceAll(s, "\r", "\n"), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			if parsed, parseErr := url.Parse(line); parseErr == nil && parsed.Scheme != "vless" && parsed.Scheme != "trojan" && parsed.Scheme != "hysteria2" && parsed.Scheme != "hy2" {
-				if skippedUnsupported != nil {
-					(*skippedUnsupported)++
-				}
-				continue
+			start := 0
+			for _, match := range subscriptionLinkBoundary.FindAllStringSubmatchIndex(line, -1) {
+				addLink(line[start:match[0]])
+				start = match[2]
 			}
-			p, e := parseURI(line)
-			if e != nil {
-				return nil, e
-			}
-			profiles = append(profiles, p)
+			addLink(line[start:])
 		}
 	}
-	visible := profiles[:0]
-	for _, profile := range profiles {
-		ip := net.ParseIP(strings.TrimSpace(profile.Address))
-		if ip != nil && ip.IsUnspecified() {
-			continue
-		}
-		visible = append(visible, profile)
-	}
-	profiles = visible
 	if len(profiles) == 0 {
-		return nil, errors.New("Нет поддерживаемых серверов. Нужна Xray JSON или подписка VLESS/Trojan/Hysteria2")
+		return nil, errors.New("Нет поддерживаемых серверов. Нужны Xray JSON или ссылки VLESS, VMess, Trojan, Shadowsocks, Hysteria2")
 	}
-	if len(profiles) > 500 {
+	if endpoints > maxSubscriptionHosts {
 		return nil, errors.New("В подписке больше 500 серверов")
 	}
-	seen := map[string]bool{}
-	unique := []Profile{}
-	for _, p := range profiles {
-		if !seen[p.ID] {
-			unique = append(unique, p)
-			seen[p.ID] = true
-		}
-	}
-	return unique, nil
+	make(profileOccurrences).assign(profiles)
+	return profiles, nil
 }
 
+var subscriptionLinkBoundary = regexp.MustCompile("[ \\t]+([A-Za-z][A-Za-z0-9+.-]*://)")
 var xrayJSONProtocols = map[string]bool{"vless": true, "vmess": true, "trojan": true, "shadowsocks": true, "hysteria": true}
 
-// profileFromXrayJSON imports one full Xray client config (Remnawave, Marzban
-// and similar panels return an array of them) or a bare outbound. The proxy is
-// the outbound tagged "proxy", else the first supported one.
-func profileFromXrayJSON(item map[string]any) (Profile, bool) {
+// A single Xray config can hold a whole pool of independent proxies.
+func profilesFromXrayJSON(item map[string]any, skip func()) []Profile {
 	name, _ := item["remarks"].(string)
 	outs, _ := item["outbounds"].([]any)
 	if _, ok := item["protocol"]; ok {
 		outs = []any{item}
 	}
-	var selected map[string]any
+	var profiles []Profile
+	var tags []string
+	attempted := false
 	for _, raw := range outs {
-		out, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
+		out, _ := raw.(map[string]any)
 		proto, _ := out["protocol"].(string)
 		if !xrayJSONProtocols[proto] {
 			continue
 		}
-		if tag, _ := out["tag"].(string); tag == "proxy" {
-			selected = out
-			break
+		attempted = true
+		clean := sanitizedOutbound(out)
+		tag, _ := out["tag"].(string)
+		label := name
+		if label == "" {
+			label = tag
+		} else if tag != "" && tag != "proxy" && len(outs) > 1 {
+			label += " · " + tag
 		}
-		if selected == nil {
-			selected = out
+		for _, single := range splitOutboundServers(clean) {
+			address, port := endpointFromOutbound(single)
+			if strings.TrimSpace(address) == "" || port < 1 || port > 65535 {
+				skip()
+				continue
+			}
+			if ip := net.ParseIP(strings.TrimSpace(address)); ip != nil && ip.IsUnspecified() {
+				continue
+			}
+			profiles = append(profiles, newProfile(label, single))
+			tags = append(tags, tag)
+			if len(profiles) > maxSubscriptionHosts {
+				return profiles
+			}
 		}
 	}
-	if selected == nil {
-		return Profile{}, false
+	if !attempted {
+		skip()
 	}
-	clean := sanitizedOutbound(selected)
-	if address, port := endpointFromOutbound(clean); address == "" || port < 1 || port > 65535 {
-		return Profile{}, false
+	routing, _ := item["routing"].(map[string]any)
+	balancers, _ := routing["balancers"].([]any)
+	return groupXrayOutbounds(name, profiles, tags, balancers, skip)
+}
+
+// Xray requires one endpoint per outbound, including in legacy arrays.
+func splitOutboundServers(out map[string]any) []map[string]any {
+	settings, _ := out["settings"].(map[string]any)
+	key := "servers"
+	if out["protocol"] == "vless" || out["protocol"] == "vmess" {
+		key = "vnext"
 	}
-	if name == "" {
-		name, _ = selected["tag"].(string)
+	servers, _ := settings[key].([]any)
+	if len(servers) < 2 || settings["address"] != nil {
+		return []map[string]any{out}
 	}
-	return newProfile(name, clean), true
+	var result []map[string]any
+	for _, server := range servers {
+		single := maps.Clone(out)
+		config := maps.Clone(settings)
+		config[key] = []any{server}
+		single["settings"] = config
+		result = append(result, single)
+	}
+	return result
 }
 
 // sanitizedOutbound imports connection settings only. Subscription-supplied
@@ -552,11 +624,14 @@ func sanitizedFinalMask(value any) map[string]any {
 }
 
 func parseURI(raw string) (Profile, error) {
+	if strings.HasPrefix(strings.ToLower(raw), "vmess://") {
+		return parseVMessLink(raw[len("vmess://"):])
+	}
 	u, e := url.Parse(raw)
 	if e != nil || u.User == nil || u.Hostname() == "" {
 		return Profile{}, errors.New("Некорректная ссылка сервера")
 	}
-	if u.Scheme != "vless" && u.Scheme != "trojan" && u.Scheme != "hysteria2" && u.Scheme != "hy2" {
+	if u.Scheme != "ss" && u.Scheme != "vless" && u.Scheme != "trojan" && u.Scheme != "hysteria2" && u.Scheme != "hy2" {
 		return Profile{}, fmt.Errorf("URI-протокол %s пока не поддерживается; используйте Xray JSON", u.Scheme)
 	}
 	port, e := strconv.Atoi(u.Port())
@@ -564,6 +639,9 @@ func parseURI(raw string) (Profile, error) {
 		return Profile{}, errors.New("Некорректный порт сервера")
 	}
 	q := u.Query()
+	if u.Scheme == "ss" {
+		return parseShadowsocksLink(u, port)
+	}
 	if u.Scheme == "hysteria2" || u.Scheme == "hy2" {
 		obfs := strings.ToLower(strings.TrimSpace(q.Get("obfs")))
 		obfsPassword := q.Get("obfs-password")
@@ -631,6 +709,24 @@ func parseURI(raw string) (Profile, error) {
 			security = "none"
 		}
 	}
+	stream, err := linkStream(q, security)
+	if err != nil {
+		return Profile{}, err
+	}
+	out := map[string]any{"tag": "proxy", "protocol": u.Scheme, "streamSettings": stream}
+	if u.Scheme == "vless" {
+		encryption := q.Get("encryption")
+		if encryption == "" {
+			encryption = "none"
+		}
+		out["settings"] = map[string]any{"vnext": []any{map[string]any{"address": u.Hostname(), "port": port, "users": []any{map[string]any{"id": u.User.Username(), "encryption": encryption, "flow": q.Get("flow")}}}}}
+	} else {
+		out["settings"] = map[string]any{"servers": []any{map[string]any{"address": u.Hostname(), "port": port, "password": u.User.Username()}}}
+	}
+	return newProfile(u.Fragment, out), nil
+}
+
+func linkStream(q url.Values, security string) (map[string]any, error) {
 	stream := map[string]any{}
 	network := q.Get("type")
 	if network == "" {
@@ -649,12 +745,12 @@ func parseURI(raw string) (Profile, error) {
 		stream["realitySettings"] = map[string]any{"serverName": q.Get("sni"), "fingerprint": q.Get("fp"), "publicKey": q.Get("pbk"), "shortId": q.Get("sid"), "spiderX": q.Get("spx")}
 	case "none":
 	default:
-		return Profile{}, errors.New("Неизвестный тип защиты соединения")
+		return nil, errors.New("Неизвестный тип защиты соединения")
 	}
 	switch network {
 	case "tcp", "raw":
 		if h := q.Get("headerType"); h != "" && h != "none" {
-			return Profile{}, errors.New("TCP headerType требует Xray JSON")
+			return nil, errors.New("TCP headerType требует Xray JSON")
 		}
 	case "ws":
 		stream["wsSettings"] = map[string]any{"path": q.Get("path"), "headers": map[string]string{"Host": q.Get("host")}}
@@ -668,7 +764,7 @@ func parseURI(raw string) (Profile, error) {
 		if q.Get("extra") != "" {
 			var extra map[string]any
 			if json.Unmarshal([]byte(q.Get("extra")), &extra) != nil {
-				return Profile{}, errors.New("Некорректный XHTTP extra")
+				return nil, errors.New("Некорректный XHTTP extra")
 			}
 			x["extra"] = extra
 		}
@@ -676,20 +772,11 @@ func parseURI(raw string) (Profile, error) {
 	case "httpupgrade":
 		stream["httpupgradeSettings"] = map[string]any{"path": q.Get("path"), "host": q.Get("host")}
 	default:
-		return Profile{}, fmt.Errorf("Транспорт %s требует Xray JSON", network)
+		return nil, fmt.Errorf("Транспорт %s требует Xray JSON", network)
 	}
-	out := map[string]any{"tag": "proxy", "protocol": u.Scheme, "streamSettings": stream}
-	if u.Scheme == "vless" {
-		encryption := q.Get("encryption")
-		if encryption == "" {
-			encryption = "none"
-		}
-		out["settings"] = map[string]any{"vnext": []any{map[string]any{"address": u.Hostname(), "port": port, "users": []any{map[string]any{"id": u.User.Username(), "encryption": encryption, "flow": q.Get("flow")}}}}}
-	} else {
-		out["settings"] = map[string]any{"servers": []any{map[string]any{"address": u.Hostname(), "port": port, "password": u.User.Username()}}}
-	}
-	return newProfile(u.Fragment, out), nil
+	return stream, nil
 }
+
 func makeConfig(p Profile) ([]byte, error) {
 	return makeConfigWithDNS(p, "cloudflare", nil)
 }
@@ -703,9 +790,13 @@ func makeConfigWithOptions(p Profile, dnsID string, customServers []string, frag
 }
 
 type routingOptions struct {
-	Mode          string
-	DirectDomains []string
-	IPRules       []string
+	UseBackupProbe  bool
+	BalanceStrategy string
+	Network         networkOptions
+	Managed         bool
+	Mode            string
+	DirectDomains   []string
+	IPRules         []string
 	// Processes are executable names (without .exe) matched by Xray's
 	// process rule; written as app:steam.exe in the rule list.
 	Processes []string
@@ -865,18 +956,25 @@ func newRoutingOptions(mode string, directDomains []string, geoIPURL, geoSiteURL
 			}
 			continue
 		}
-		if strings.HasPrefix(lowerItem, "geoip:") {
-			value := strings.TrimSpace(item[len("geoip:"):])
+		ipRule := ""
+		if ip := net.ParseIP(item); ip != nil {
+			ipRule = ip.String()
+		} else if _, network, err := net.ParseCIDR(item); err == nil {
+			ipRule = network.String()
+		} else if strings.HasPrefix(lowerItem, "geoip:") {
+			value := strings.TrimSpace(lowerItem[len("geoip:"):])
 			if !validGeoDataTag(value) {
 				return routingOptions{}, errors.New("Правило geoip: содержит недопустимое имя списка")
 			}
-			normalizedItem := "geoip:" + strings.ToLower(value)
-			if _, exists := seen[normalizedItem]; !exists {
-				seen[normalizedItem] = struct{}{}
-				ipRules = append(ipRules, normalizedItem)
-				needsGeoIP = true
+			ipRule = "geoip:" + value
+			needsGeoIP = true
+		}
+		if ipRule != "" {
+			if _, exists := seen[ipRule]; !exists {
+				seen[ipRule] = struct{}{}
+				ipRules = append(ipRules, ipRule)
 			}
-			if len(normalized)+len(ipRules) > 512 {
+			if len(normalized)+len(ipRules)+len(processes) > 512 {
 				return routingOptions{}, errors.New("Можно добавить не больше 512 правил маршрутизации")
 			}
 			continue
@@ -923,7 +1021,7 @@ func newRoutingOptions(mode string, directDomains []string, geoIPURL, geoSiteURL
 		}
 		seen[normalizedItem] = struct{}{}
 		normalized = append(normalized, normalizedItem)
-		if len(normalized)+len(ipRules) > 512 {
+		if len(normalized)+len(ipRules)+len(processes) > 512 {
 			return routingOptions{}, errors.New("Можно добавить не больше 512 правил маршрутизации")
 		}
 	}
@@ -988,25 +1086,27 @@ func (routing routingOptions) hasSelectionRules() bool {
 	return len(routing.DirectDomains) > 0 || len(routing.IPRules) > 0 || len(routing.Processes) > 0
 }
 
-func routingSelectionRules(routing routingOptions, targetKey, target string) []any {
-	rules := make([]any, 0, 3)
-	if len(routing.Processes) > 0 {
-		rules = append(rules, map[string]any{
-			"type": "field", "inboundTag": routing.inboundTags(),
-			"process": routing.Processes, targetKey: target,
-		})
+// A catch-all rule prevents IPIfNonMatch from ever retrying with DNS.
+func (routing routingOptions) domainStrategy() string {
+	if len(routing.IPRules) > 0 || routing.Network.LAN {
+		return "IPOnDemand"
 	}
-	if len(routing.DirectDomains) > 0 {
-		rules = append(rules, map[string]any{
-			"type": "field", "inboundTag": routing.inboundTags(),
-			"domain": routing.DirectDomains, targetKey: target,
-		})
+	return "AsIs"
+}
+
+func routingSelectionRules(r routingOptions, key, target string) []any {
+	var rules []any
+	add := func(field, label string, items []string) {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": r.inboundTags(), field: items, key: target, "ruleTag": label})
 	}
-	if len(routing.IPRules) > 0 {
-		rules = append(rules, map[string]any{
-			"type": "field", "inboundTag": routing.inboundTags(),
-			"ip": routing.IPRules, targetKey: target,
-		})
+	if len(r.Processes) > 0 {
+		add("process", "Приложения", r.Processes)
+	}
+	for _, item := range r.DirectDomains {
+		add("domain", item, []string{item})
+	}
+	for _, item := range r.IPRules {
+		add("ip", item, []string{item})
 	}
 	return rules
 }
@@ -1068,13 +1168,21 @@ func makeAutoConfigWithRoutingAndDoH(profiles []Profile, dnsID string, customSer
 	}
 	config := runtimeConfigWithRouting(outbounds, dns, outboundInterface, routing)
 	fallbackTag := "auto-" + profiles[0].ID
+	strategy := routing.BalanceStrategy
+	if strategy == "" {
+		strategy = "leastping"
+	}
+	probeURL := primaryCheckURL
+	if routing.UseBackupProbe {
+		probeURL = backupCheckURL
+	}
 	config["observatory"] = map[string]any{
 		"subjectSelector":   []string{"auto-"},
-		"probeUrl":          "https://www.gstatic.com/generate_204",
+		"probeUrl":          probeURL,
 		"probeInterval":     autoProbeInterval,
 		"enableConcurrency": true,
 	}
-	rules := dnsRoutingRules(dns, routing)
+	rules := networkRules(dns, routing, true)
 	if routing.Mode == "bypass" {
 		rules = append(rules, routingSelectionRules(routing, "outboundTag", "direct")...)
 	} else if routing.Mode == "proxy_only" {
@@ -1084,14 +1192,17 @@ func makeAutoConfigWithRoutingAndDoH(profiles []Profile, dnsID string, customSer
 	if routing.Mode != "proxy_only" {
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": routing.inboundTags(), "balancerTag": "shadow-auto"})
 	}
+	// Internal health and public-IP requests must follow Auto, even in
+	// proxy_only mode, without being matched by user bypass rules.
+	rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{probeInboundTag}, "balancerTag": "shadow-auto"})
 	config["routing"] = map[string]any{
-		"domainStrategy": "IPIfNonMatch",
+		"domainStrategy": routing.domainStrategy(),
 		"rules":          rules,
 		"balancers": []any{map[string]any{
 			"tag":         "shadow-auto",
 			"selector":    []string{"auto-"},
 			"fallbackTag": fallbackTag,
-			"strategy":    map[string]any{"type": "leastping"},
+			"strategy":    map[string]any{"type": strategy},
 		}},
 	}
 	attachGeoDataConfig(config, routing)
@@ -1140,8 +1251,13 @@ func runtimeConfigWithRouting(outbounds []any, dns dnsPreset, outboundInterface 
 	// when the default full-VPN mode is selected because no rule points to it.
 	runtimeOutbounds := make([]any, 0, len(outbounds)+2)
 	runtimeOutbounds = append(runtimeOutbounds, outbounds...)
-	runtimeOutbounds = append(runtimeOutbounds, map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{}})
-	if dns.DoHURL != "" {
+	direct := map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{}}
+	if routing.Managed {
+		// Avoid a second lookup via the OS resolver, especially for split DNS.
+		direct["streamSettings"] = map[string]any{"sockopt": map[string]any{"domainStrategy": "ForceIP"}}
+	}
+	runtimeOutbounds = append(runtimeOutbounds, direct)
+	if (routing.Managed || dns.DoHURL != "") && !routing.Proxy {
 		runtimeOutbounds = append(runtimeOutbounds, map[string]any{"tag": "dns-out", "protocol": "dns", "settings": map[string]any{}})
 	}
 	sniffing := map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}}
@@ -1154,7 +1270,7 @@ func runtimeConfigWithRouting(outbounds []any, dns dnsPreset, outboundInterface 
 		}
 	}
 	config := map[string]any{
-		"log":       map[string]any{"loglevel": "debug"},
+		"log":       map[string]any{"loglevel": "warning", "access": "none"},
 		"inbounds":  inbounds,
 		"outbounds": runtimeOutbounds,
 		"policy": map[string]any{"system": map[string]any{
@@ -1163,10 +1279,13 @@ func runtimeConfigWithRouting(outbounds []any, dns dnsPreset, outboundInterface 
 		}},
 		"stats": map[string]any{},
 	}
-	if dns.DoHURL != "" {
-		config["dns"] = map[string]any{"servers": []string{dns.DoHURL}, "queryStrategy": "UseIP"}
+	if routing.Network.Debug {
+		config["log"] = map[string]any{"loglevel": "debug"}
 	}
-	rules := dnsRoutingRules(dns, routing)
+	if dns.DoHURL != "" || routing.Managed {
+		config["dns"] = resolverConfig(dns, routing)
+	}
+	rules := networkRules(dns, routing, false)
 	if routing.Mode != "full" && routing.hasSelectionRules() {
 		if routing.Mode == "proxy_only" {
 			rules = append(rules, routingSelectionRules(routing, "outboundTag", "proxy")...)
@@ -1176,7 +1295,7 @@ func runtimeConfigWithRouting(outbounds []any, dns dnsPreset, outboundInterface 
 		}
 	}
 	if len(rules) > 0 {
-		config["routing"] = map[string]any{"domainStrategy": "IPIfNonMatch", "rules": rules}
+		config["routing"] = map[string]any{"domainStrategy": routing.domainStrategy(), "rules": rules}
 	}
 	attachGeoDataConfig(config, routing)
 	return config
@@ -1187,21 +1306,6 @@ const (
 	localSocksPort = 10808
 	localHTTPPort  = 10809
 )
-
-func dnsRoutingRules(dns dnsPreset, routing routingOptions) []any {
-	// Port 53 is only intercepted inside the TUN; proxy clients resolve through
-	// the proxy themselves.
-	if dns.DoHURL == "" || routing.Proxy {
-		return []any{}
-	}
-	return []any{map[string]any{
-		"type":        "field",
-		"inboundTag":  []string{"tun-in"},
-		"network":     "tcp,udp",
-		"port":        "53",
-		"outboundTag": "dns-out",
-	}}
-}
 
 func marshalRuntimeConfig(outbounds []any, dns dnsPreset, outboundInterface string) ([]byte, error) {
 	return marshalRuntimeConfigWithRouting(outbounds, dns, outboundInterface, routingOptions{})

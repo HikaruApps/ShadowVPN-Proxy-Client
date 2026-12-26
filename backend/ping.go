@@ -3,14 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +17,7 @@ import (
 )
 
 type PingResult struct {
+	backupProbe     bool
 	ID              string `json:"id"`
 	LatencyMS       int64  `json:"latencyMs,omitempty"`
 	Available       bool   `json:"available"`
@@ -27,6 +25,10 @@ type PingResult struct {
 }
 
 type pingOptions struct {
+	backupProbe       *bool
+	Run               uint32
+	progress          chan<- PingResult
+	Fragmentation     bool
 	OutboundInterface string
 	AllowEndpoint     func(proxyEndpoint) error
 }
@@ -137,23 +139,36 @@ func httpPingProfileWithOptions(ctx context.Context, profile Profile, method str
 	if err != nil {
 		return 0, "", err
 	}
+	// A dual-stack DNS response does not imply both families are reachable.
+	// Try one alternate family within the same overall Auto deadline.
+	if method == "auto" {
+		for _, address := range bootstrap.Candidates[1:] {
+			if (net.ParseIP(address).To4() == nil) == (net.ParseIP(resolved.Address).To4() == nil) {
+				continue
+			}
+			first, cancel := context.WithTimeout(ctx, 4*time.Second)
+			ms, ip, probeErr := httpPingResolved(first, resolved, method, options)
+			cancel()
+			if probeErr == nil || ctx.Err() != nil {
+				return ms, ip, probeErr
+			}
+			resolved, err = profileWithEndpoint(profile, address, bootstrap.OriginalAddress)
+			if err != nil {
+				return 0, "", err
+			}
+			break
+		}
+	}
+	return httpPingResolved(ctx, resolved, method, options)
+}
+
+func httpPingResolved(ctx context.Context, resolved Profile, method string, options pingOptions) (int64, string, error) {
 	if options.AllowEndpoint != nil {
-		if err = options.AllowEndpoint(proxyEndpoint{Address: resolved.Address, Port: resolved.Port}); err != nil {
+		if err := options.AllowEndpoint(proxyEndpoint{Address: resolved.Address, Port: resolved.Port}); err != nil {
 			return 0, "", err
 		}
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, "", err
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-	tokenBytes := make([]byte, 16)
-	if _, err = rand.Read(tokenBytes); err != nil {
-		return 0, "", err
-	}
-	probePassword := hex.EncodeToString(tokenBytes)
-	outbound, err := configuredOutbound(resolved, "probe", false)
+	outbound, err := configuredOutbound(resolved, "probe", options.Fragmentation)
 	if err != nil {
 		return 0, "", err
 	}
@@ -163,14 +178,7 @@ func httpPingProfileWithOptions(ctx context.Context, profile Profile, method str
 		sockopt["interface"] = options.OutboundInterface
 	}
 	config, err := json.Marshal(map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"inbounds": []any{map[string]any{
-			"tag": "probe-in", "listen": "127.0.0.1", "port": port, "protocol": "http",
-			"settings": map[string]any{
-				"timeout":  8,
-				"accounts": []any{map[string]any{"user": "shadowvpn", "pass": probePassword}},
-			},
-		}},
+		"log":       map[string]any{"loglevel": "none"},
 		"outbounds": []any{outbound},
 	})
 	if err != nil {
@@ -188,19 +196,26 @@ func httpPingProfileWithOptions(ctx context.Context, profile Profile, method str
 	if err = instance.Start(); err != nil {
 		return 0, "", err
 	}
-	proxyURL := &url.URL{
-		Scheme: "http",
-		Host:   net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-		User:   url.UserPassword("shadowvpn", probePassword),
-	}
+	// Dial through this candidate directly. There is no temporary listening
+	// port to race with another worker or a local application.
 	transport := &http.Transport{
-		Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true,
-		DialContext:         (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
+		DialContext: instanceDial(instance), DisableKeepAlives: true,
 		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 7 * time.Second,
 	}
 	defer transport.CloseIdleConnections()
+	if method == "auto" {
+		started := time.Now()
+		backup, err := checkConnectivity(ctx, transport, 9*time.Second)
+		if err != nil {
+			return 0, "", err
+		}
+		if options.backupProbe != nil {
+			*options.backupProbe = backup
+		}
+		return max(1, time.Since(started).Milliseconds()), resolved.Address, nil
+	}
 	client := &http.Client{Transport: transport, Timeout: 9 * time.Second}
-	request, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), "https://www.gstatic.com/generate_204", nil)
+	request, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), primaryCheckURL, nil)
 	if err != nil {
 		return 0, "", err
 	}
@@ -221,7 +236,7 @@ func httpPingProfileWithOptions(ctx context.Context, profile Profile, method str
 	if latency < 1 {
 		latency = 1
 	}
-	return latency, bootstrap.SelectedAddress, nil
+	return latency, resolved.Address, nil
 }
 
 func pingProfilesWithMethod(parent context.Context, profiles []Profile, method string) []PingResult {
@@ -229,7 +244,13 @@ func pingProfilesWithMethod(parent context.Context, profiles []Profile, method s
 }
 
 func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, method string, options pingOptions) []PingResult {
-	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
+	timeout := 45 * time.Second
+	if method == "auto" {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	var firstSuccess sync.Once
+	var grace *time.Timer
 	defer cancel()
 	results := make([]PingResult, len(profiles))
 	jobs := make(chan int)
@@ -247,19 +268,21 @@ func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, m
 			defer group.Done()
 			for index := range jobs {
 				profile := profiles[index]
-				probeMethod := method
-				if probeMethod == "auto" {
-					if profile.Protocol == "hysteria" {
-						probeMethod = "head"
-					} else {
-						probeMethod = "tcp"
-					}
-				}
 				var latency int64
+				var backup bool
 				var resolvedAddress string
 				var err error
-				if probeMethod == "head" || probeMethod == "get" {
-					latency, resolvedAddress, err = httpPingProfileWithOptions(ctx, profile, probeMethod, options)
+				if ctx.Err() != nil {
+					err = ctx.Err()
+				} else if method == "head" || method == "get" || method == "auto" {
+					candidate := options
+					candidate.backupProbe = &backup
+					latency, resolvedAddress, err = httpPingProfileWithOptions(ctx, profile, method, candidate)
+					// Compare actual tunnel latency without waiting for every dead
+					// endpoint. Xray keeps observing the rest after startup.
+					if method == "auto" && err == nil {
+						firstSuccess.Do(func() { grace = time.AfterFunc(1500*time.Millisecond, cancel) })
+					}
 				} else {
 					if options.OutboundInterface != "" {
 						var resolved Profile
@@ -271,7 +294,10 @@ func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, m
 						latency, resolvedAddress, err = tcpPingEndpointWithOptions(ctx, profile.Address, profile.Port, options)
 					}
 				}
-				results[index] = PingResult{ID: profile.ID, LatencyMS: latency, Available: err == nil, ResolvedAddress: resolvedAddress}
+				results[index] = PingResult{ID: profile.ID, LatencyMS: latency, Available: err == nil, backupProbe: backup, ResolvedAddress: resolvedAddress}
+				if options.progress != nil && ctx.Err() == nil {
+					options.progress <- results[index]
+				}
 			}
 		}()
 	}
@@ -284,5 +310,72 @@ func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, m
 	}
 	close(jobs)
 	group.Wait()
+	if grace != nil {
+		grace.Stop()
+	}
 	return results
+}
+
+// Only the worker loop manipulates cancellation. Drain the probe goroutines
+// before closing a WFP guard or replacing the subscription.
+func (w *worker) stopPing() {
+	if w.pingCancel != nil {
+		w.pingCancel()
+		<-w.pingDone
+		w.pingCancel = nil
+		w.pingRun = 0
+	}
+}
+func (w *worker) startPing(parent context.Context, id int, method string, options pingOptions) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	w.pingDone, w.pingCancel, w.pingRun = done, cancel, options.Run
+	profiles := w.profiles
+	go func() {
+		defer close(done)
+		defer cancel()
+		ctx = context.WithValue(ctx, endpointCacheKey{}, &endpointLookups{})
+		// One bounded queue per run. Stop the reporter before sending the final
+		// reply, so a delayed event cannot outlive its request on the wire.
+		updates := make(chan PingResult, 32)
+		reported := make(chan struct{})
+		if options.Run != 0 {
+			options.progress = updates
+			go func() {
+				defer close(reported)
+				w.reportPing(ctx, options.Run, updates)
+			}()
+		}
+		results := pingProfilesWithAutoMethodOptions(ctx, profiles, method, options)
+		if options.Run != 0 {
+			close(updates)
+			<-reported
+		}
+		if ctx.Err() != nil {
+			w.send(map[string]any{"id": id, "ok": false, "error": "Проверка отменена"})
+			return
+		}
+		w.send(map[string]any{"id": id, "ok": true, "result": results})
+	}()
+}
+
+// The final reply contains every result, including the last partial batch.
+func (w *worker) reportPing(ctx context.Context, run uint32, updates <-chan PingResult) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	batch := make([]PingResult, 0, 32)
+	for {
+		select {
+		case sample, ok := <-updates:
+			if !ok {
+				return
+			}
+			batch = append(batch, sample)
+		case <-ticker.C:
+			if len(batch) > 0 && ctx.Err() == nil {
+				w.send(map[string]any{"event": "ping", "run": run, "samples": batch})
+				batch = batch[:0]
+			}
+		}
+	}
 }

@@ -4,6 +4,7 @@
   const { listen } = window.__TAURI__.event;
   const subscribers = new Set();
   const profileSubscribers = new Set();
+  const pingSubscribers = new Set();
   const trafficSubscribers = new Set();
   const logSubscribers = new Set();
   const updateProgressSubscribers = new Set();
@@ -18,6 +19,9 @@
   }).catch(() => {});
   listen('vpn:profile', event => {
     for (const callback of profileSubscribers) callback(event.payload);
+  }).catch(() => {});
+  listen('vpn:ping', event => {
+    for (const callback of pingSubscribers) callback(event.payload);
   }).catch(() => {});
   listen('vpn:traffic', event => {
     for (const callback of trafficSubscribers) callback(event.payload);
@@ -40,12 +44,17 @@
   }
   window.vpnApi = Object.freeze({
     importSubscription: (url, reason = 'manual') => call('vpn_import', { url, reason }),
-    importSubscriptions: (urls, reason = 'manual') => call('vpn_import_many', { urls, reason }),
+    importSubscriptions: (urls, reason = 'manual', excludeDuplicates = []) => call('vpn_import_many', { urls, reason, excludeDuplicates }),
     openExternalURL: url => call('vpn_open_url', { url }),
-    connect: (profileId, dns = 'cloudflare', dnsServers = [], fragmentation = false, killSwitch = false, autoProfileIds = [], routeMode = 'full', directDomains = [], geoIpUrl = '', geoSiteUrl = '', dnsDoh = '', connectionMode = 'tun', autoReconnect = true) => call('vpn_connect', { profileId, dns, dnsServers, fragmentation, killSwitch, autoProfileIds, routeMode, directDomains, geoIpUrl, geoSiteUrl, dnsDoh, replaceCurrent: false, connectionMode, autoReconnect }),
-    switchServer: (profileId, dns = 'cloudflare', dnsServers = [], fragmentation = false, killSwitch = false, autoProfileIds = [], routeMode = 'full', directDomains = [], geoIpUrl = '', geoSiteUrl = '', dnsDoh = '', connectionMode = 'tun', autoReconnect = true) => call('vpn_connect', { profileId, dns, dnsServers, fragmentation, killSwitch, autoProfileIds, routeMode, directDomains, geoIpUrl, geoSiteUrl, dnsDoh, replaceCurrent: true, connectionMode, autoReconnect }),
+    connect: (profileId, dns = 'cloudflare', dnsServers = [], fragmentation = false, killSwitch = false, autoProfileIds = [], routeMode = 'full', directDomains = [], geoIpUrl = '', geoSiteUrl = '', dnsDoh = '', connectionMode = 'tun', autoReconnect = true, network = {}) => call('vpn_connect', { profileId, dns, dnsServers, fragmentation, killSwitch, autoProfileIds, routeMode, directDomains, geoIpUrl, geoSiteUrl, dnsDoh, replaceCurrent: false, connectionMode, autoReconnect, network }),
+    switchServer: (profileId, dns = 'cloudflare', dnsServers = [], fragmentation = false, killSwitch = false, autoProfileIds = [], routeMode = 'full', directDomains = [], geoIpUrl = '', geoSiteUrl = '', dnsDoh = '', connectionMode = 'tun', autoReconnect = true, network = {}) => call('vpn_connect', { profileId, dns, dnsServers, fragmentation, killSwitch, autoProfileIds, routeMode, directDomains, geoIpUrl, geoSiteUrl, dnsDoh, replaceCurrent: true, connectionMode, autoReconnect, network }),
+    checkRoute: host => call('vpn_route_check', { host }),
+    auditNetwork: () => call('vpn_network_audit'),
+    prepareGeo: (routeMode, directDomains, geoIpUrl, geoSiteUrl) => call('vpn_prepare_geo', { routeMode, directDomains, geoIpUrl, geoSiteUrl }),
     disconnect: () => call('vpn_disconnect'),
-    ping: (pingMethod = 'tcp') => call('vpn_ping', { pingMethod }),
+    ping: (pingMethod = 'tcp', pingRun = 0) => call('vpn_ping', { pingMethod, pingRun }),
+    stopPing: pingRun => call('vpn_stop_ping', { pingRun }),
+    onPing: callback => { pingSubscribers.add(callback); return () => pingSubscribers.delete(callback); },
     loadVault: () => call('vpn_vault_load'),
     saveVault: data => call('vpn_vault_save', { data }),
     setCloseToTray: enabled => call('vpn_set_close_to_tray', { enabled }),

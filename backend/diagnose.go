@@ -25,15 +25,7 @@ func diagnoseCandidates(profiles []Profile, profileID string, autoProfileIDs []s
 	if profileID == "" {
 		return nil, errors.New("Выберите сервер")
 	}
-	var candidates []Profile
-	if isAutoProfileID(profileID) {
-		candidates = profilesByID(profiles, autoProfileIDs)
-		if profileID == autoNoRUProfileID {
-			candidates = withoutRussianProfiles(candidates)
-		}
-	} else {
-		candidates = profilesByID(profiles, []string{profileID})
-	}
+	candidates, _ := connectionCandidates(profiles, profileID, autoProfileIDs)
 	if len(candidates) == 0 {
 		return nil, errors.New("Сервер отсутствует в подписке. Обновите её")
 	}

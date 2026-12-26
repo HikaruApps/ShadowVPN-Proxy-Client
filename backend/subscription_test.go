@@ -90,12 +90,12 @@ func TestBadSubscriptions(t *testing.T) {
 }
 func TestDuplicateProfiles(t *testing.T) {
 	ps, e := parseSubscription([]byte(sample + "\n" + sample))
-	if e != nil || len(ps) != 1 {
-		t.Fatal("deduplication", e)
+	if e != nil || len(ps) != 2 || ps[0].ID == ps[1].ID || len(uniqueProfiles(ps)) != 1 {
+		t.Fatal("copies must remain individually selectable by default", e)
 	}
 }
 
-func TestMergeSubscriptionProfilesPreservesOrderAndRemovesDuplicates(t *testing.T) {
+func TestMergeSubscriptionProfilesPreservesOrderAndCopies(t *testing.T) {
 	first, err := parseSubscription([]byte(sample))
 	if err != nil {
 		t.Fatal(err)
@@ -104,8 +104,9 @@ func TestMergeSubscriptionProfilesPreservesOrderAndRemovesDuplicates(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	merged := mergeSubscriptionProfiles(first, []Profile{first[0], secondProfile})
-	if len(merged) != 2 || merged[0].ID != first[0].ID || merged[1].ID != secondProfile.ID {
+	merged := append(first, first[0], secondProfile)
+	make(profileOccurrences).assign(merged)
+	if len(merged) != 3 || merged[0].ID != first[0].ID || merged[1].ID == first[0].ID || merged[2].ID != secondProfile.ID {
 		t.Fatalf("unexpected merged profiles: %#v", merged)
 	}
 }
@@ -167,7 +168,7 @@ func TestDomainRoutingModesProduceSafeRules(t *testing.T) {
 	}
 	rules, _ := decoded["routing"].(map[string]any)
 	routingRules, _ := rules["rules"].([]any)
-	if len(routingRules) != 1 {
+	if len(routingRules) != 3 {
 		t.Fatalf("unexpected routing rules: %#v", routingRules)
 	}
 	firstRule, _ := routingRules[0].(map[string]any)
@@ -291,7 +292,7 @@ func TestAutoDomainRoutingKeepsBalancerFallback(t *testing.T) {
 	}
 	routingConfig, _ := decoded["routing"].(map[string]any)
 	rules, _ := routingConfig["rules"].([]any)
-	if len(rules) != 2 {
+	if len(rules) != 3 {
 		t.Fatalf("unexpected Auto proxy-only rules: %#v", rules)
 	}
 	first, _ := rules[0].(map[string]any)
@@ -358,5 +359,43 @@ func TestSubscriptionUserInfoHeader(t *testing.T) {
 	header.Set("subscription-userinfo", "upload=-5; download=abc")
 	if metadata := subscriptionMetadataFromHeaders(header); metadata.Upload != 0 || metadata.Download != 0 {
 		t.Fatalf("invalid userinfo accepted: %#v", metadata)
+	}
+}
+
+func TestPartialSubscriptionPreservesNamesAndSkipsBrokenLinks(t *testing.T) {
+	raw := "# subscription header\r\n" + sample + " West\nvless://broken\n" + strings.Replace(sample, "example.com:443", "another.example:443", 1) + " East"
+	skipped := 0
+	profiles, err := parseSubscriptionWithStats([]byte(raw), &skipped)
+	if err != nil || len(profiles) != 2 || skipped != 1 || profiles[0].Name != "Poland West" || profiles[1].Name != "Poland East" {
+		t.Fatalf("import failed count=%d skipped=%d err=%v", len(profiles), skipped, err)
+	}
+}
+
+func TestBase64JSONPool(t *testing.T) {
+	raw := `[{"outbounds":[{"protocol":"freedom"},{"protocol":"vless","tag":"proxy","settings":{}},{"protocol":"trojan","tag":"one","settings":{"servers":[{"address":"a.test","port":443,"password":"test"},{"address":"b.test","port":443,"password":"test"}]}},{"protocol":"trojan","tag":"two","settings":{"address":"c.test","port":443,"password":"test"}}]}]`
+	skipped := 0
+	profiles, err := parseSubscriptionWithStats([]byte(base64.RawURLEncoding.EncodeToString([]byte(raw))), &skipped)
+	if err != nil || len(profiles) != 3 || skipped != 1 {
+		t.Fatalf("count=%d skipped=%d err=%v", len(profiles), skipped, err)
+	}
+	for i, host := range []string{"a.test", "b.test", "c.test"} {
+		if profiles[i].Address != host || !validOutbound(profiles[i]) {
+			t.Errorf("invalid endpoint %d", i)
+		}
+	}
+}
+
+func TestMixedShareLinks(t *testing.T) {
+	vm := `{"add":"server.test","port":"443","id":"11111111-1111-4111-8111-111111111111","net":"ws","tls":"tls","path":"/ws","host":"server.test","ps":"VMess West"}`
+	ss := "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:test-password")) + "@example.com:443#SS"
+	raw := sample + " " + ss + "\nvmess://" + base64.StdEncoding.EncodeToString([]byte(vm))
+	profiles, err := parseSubscription([]byte(raw))
+	if err != nil || len(profiles) != 3 || profiles[1].Protocol != "shadowsocks" || profiles[2].Transport != "ws" {
+		t.Fatalf("count=%d err=%v", len(profiles), err)
+	}
+	for _, p := range profiles {
+		if !validOutbound(p) {
+			t.Errorf("invalid outbound %s", p.Protocol)
+		}
 	}
 }

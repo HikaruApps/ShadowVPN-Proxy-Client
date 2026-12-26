@@ -1,10 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"strings"
+	"sync"
+	"unicode"
+
+	"github.com/xtls/xray-core/core"
 )
 
 const (
@@ -12,6 +18,7 @@ const (
 	autoNoRUProfileID = "000000000000000000000001"
 )
 
+const probeInboundTag = "shadow-internal"
 const autoProbeInterval = "30s"
 
 type proxyEndpoint struct {
@@ -48,8 +55,7 @@ func isRussianProfile(profile Profile) bool {
 	if strings.Contains(name, "🇷🇺") {
 		return true
 	}
-	for _, field := range strings.Fields(name) {
-		field = strings.Trim(field, "[](){}|/\\:;,.—–-_🏴🏳️")
+	for _, field := range strings.FieldsFunc(name, func(r rune) bool { return !unicode.IsLetter(r) }) {
 		switch field {
 		case "ru", "rus", "russia", "россия", "рф":
 			return true
@@ -70,7 +76,11 @@ func withoutRussianProfiles(profiles []Profile) []Profile {
 
 func profilesForRenderer(profiles []Profile) []Profile {
 	result := make([]Profile, 0, len(profiles)+2)
-	result = append(result, autoProfile(), autoNoRUProfile())
+	for _, group := range []Profile{autoProfile(), autoNoRUProfile()} {
+		peers, _ := connectionCandidates(profiles, group.ID, nil)
+		group.MemberCount = len(peers)
+		result = append(result, group)
+	}
 	return append(result, profiles...)
 }
 
@@ -103,18 +113,35 @@ func pingProfilesWithAutoMethod(parent context.Context, profiles []Profile, meth
 }
 
 func pingProfilesWithAutoMethodOptions(parent context.Context, profiles []Profile, method string, options pingOptions) []PingResult {
-	results := pingProfilesWithMethodOptions(parent, profiles, method, options)
-	auto := PingResult{ID: autoProfileID}
-	if _, best, ok := fastestProfile(profiles, results); ok {
-		auto.Available = true
-		auto.LatencyMS = best.LatencyMS
+	// Probe a shared outbound once, then map it to its visible aliases and
+	// compute each subscription balancer's best latency from its own members.
+	peers, _ := connectionCandidates(profiles, autoProfileID, nil)
+	byID := make(map[string]PingResult, len(peers))
+	for _, sample := range pingProfilesWithMethodOptions(parent, peers, method, options) {
+		byID[sample.ID] = sample
 	}
-	autoNoRU := PingResult{ID: autoNoRUProfileID}
-	if _, best, ok := fastestProfile(withoutRussianProfiles(profiles), results); ok {
-		autoNoRU.Available = true
-		autoNoRU.LatencyMS = best.LatencyMS
+	best := func(id string, members []Profile) PingResult {
+		result := PingResult{ID: id}
+		for _, member := range members {
+			sample := byID[member.connectionID()]
+			if sample.Available && (!result.Available || sample.LatencyMS < result.LatencyMS) {
+				result.Available, result.LatencyMS = true, sample.LatencyMS
+			}
+		}
+		return result
 	}
-	return append([]PingResult{auto, autoNoRU}, results...)
+	noRU, _ := connectionCandidates(profiles, autoNoRUProfileID, nil)
+	results := []PingResult{best(autoProfileID, peers), best(autoNoRUProfileID, noRU)}
+	for _, p := range profiles {
+		if len(p.Members) > 0 {
+			results = append(results, best(p.ID, p.Members))
+		} else {
+			sample := byID[p.connectionID()]
+			sample.ID = p.ID
+			results = append(results, sample)
+		}
+	}
+	return results
 }
 
 // prepareAutoProfiles puts the fastest reachable profile first, then resolves
@@ -142,24 +169,53 @@ func prepareAutoProfiles(ctx context.Context, profiles []Profile, results []Ping
 	endpoints := make([]proxyEndpoint, 0, len(profiles))
 	warnings := make([]string, 0)
 	seenEndpoints := make(map[proxyEndpoint]struct{}, len(profiles))
+	// Resolve concurrently but commit in subscription order so ties and the
+	// fallback tag remain deterministic. Results are scoped to this attempt.
+	type outcome struct {
+		profile Profile
+		err     error
+	}
+	outcomes := make([]outcome, len(order))
+	var wg sync.WaitGroup
+	jobs := make(chan int)
+	for range min(8, len(order)) {
+		wg.Go(func() {
+			for index := range jobs {
+				profile := profiles[index]
+				resolvedAddress := strings.TrimSpace(byID[profile.ID].ResolvedAddress)
+				var resolved Profile
+				var err error
+				if net.ParseIP(resolvedAddress) != nil {
+					originalHost := strings.TrimSpace(profile.Address)
+					if net.ParseIP(originalHost) != nil {
+						originalHost = ""
+					}
+					resolved, err = profileWithEndpoint(profile, resolvedAddress, originalHost)
+				} else {
+					resolved, _, err = resolveProfileEndpoint(ctx, profile)
+				}
+				outcomes[index] = outcome{resolved, err}
+			}
+		})
+	}
+	for _, index := range order {
+		jobs <- index
+	}
+	close(jobs)
+	wg.Wait()
 	for position, index := range order {
 		profile := profiles[index]
-		resolvedAddress := strings.TrimSpace(byID[profile.ID].ResolvedAddress)
-		var resolved Profile
-		var err error
-		if net.ParseIP(resolvedAddress) != nil {
-			originalHost := strings.TrimSpace(profile.Address)
-			if net.ParseIP(originalHost) != nil {
-				originalHost = ""
-			}
-			resolved, err = profileWithEndpoint(profile, resolvedAddress, originalHost)
-		} else {
-			resolved, _, err = resolveProfileEndpoint(ctx, profile)
-		}
+		resolved, err := outcomes[index].profile, outcomes[index].err
 		if err != nil {
 			if position == 0 {
 				return nil, nil, warnings, err
 			}
+			warnings = append(warnings, profile.Name)
+			continue
+		}
+		// A malformed secondary outbound would otherwise prevent the entire
+		// pool from starting. Successful probes already loaded their config.
+		if !byID[profile.ID].Available && !validOutbound(resolved) {
 			warnings = append(warnings, profile.Name)
 			continue
 		}
@@ -171,4 +227,47 @@ func prepareAutoProfiles(ctx context.Context, profiles []Profile, results []Ping
 		}
 	}
 	return prepared, endpoints, warnings, nil
+}
+
+func validOutbound(profile Profile) bool {
+	out, err := configuredOutbound(profile, "probe", false)
+	if err != nil {
+		return false
+	}
+	data, err := json.Marshal(map[string]any{"outbounds": []any{out}})
+	if err != nil {
+		return false
+	}
+	_, err = core.LoadConfig("json", bytes.NewReader(data))
+	return err == nil
+}
+
+func rememberCandidate(recent []string, id string) []string {
+	next := []string{id}
+	for _, other := range recent {
+		if other != id && len(next) < 6 {
+			next = append(next, other)
+		}
+	}
+	return next
+}
+
+func prioritizeCandidates(profiles []Profile, recent []string) []Profile {
+	prioritized := make([]Profile, 0, len(profiles))
+	used := make(map[string]bool)
+	for _, id := range recent {
+		for _, p := range profiles {
+			if p.ID == id && !used[id] {
+				prioritized = append(prioritized, p)
+				used[id] = true
+				break
+			}
+		}
+	}
+	for _, p := range profiles {
+		if !used[p.ID] {
+			prioritized = append(prioritized, p)
+		}
+	}
+	return prioritized
 }

@@ -6,10 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -20,33 +18,37 @@ import (
 
 	"github.com/xtls/xray-core/app/observatory"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/extension"
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
 
 type request struct {
-	ID             int      `json:"id"`
-	Method         string   `json:"method"`
-	URL            string   `json:"url"`
-	URLs           []string `json:"urls"`
-	Reason         string   `json:"reason"`
-	ProfileID      string   `json:"profileId"`
-	DNS            string   `json:"dns"`
-	DNSServers     []string `json:"dnsServers"`
-	DNSDoH         string   `json:"dnsDoh"`
-	Fragment       bool     `json:"fragmentation"`
-	KillSwitch     bool     `json:"killSwitch"`
-	AutoProfileIDs []string `json:"autoProfileIds"`
-	Masked         bool     `json:"masked"`
-	PingMethod     string   `json:"pingMethod"`
-	RouteMode      string   `json:"routeMode"`
-	DirectDomains  []string `json:"directDomains"`
-	GeoIPURL       string   `json:"geoIpUrl"`
-	GeoSiteURL     string   `json:"geoSiteUrl"`
-	ConnectionMode string   `json:"connectionMode"`
-	AutoReconnect  bool     `json:"autoReconnect"`
-	Data           string   `json:"data"`
+	Network           networkOptions `json:"network"`
+	ID                int            `json:"id"`
+	Method            string         `json:"method"`
+	URL               string         `json:"url"`
+	URLs              []string       `json:"urls"`
+	ExcludeDuplicates []bool         `json:"excludeDuplicates"`
+	Reason            string         `json:"reason"`
+	ProfileID         string         `json:"profileId"`
+	DNS               string         `json:"dns"`
+	DNSServers        []string       `json:"dnsServers"`
+	DNSDoH            string         `json:"dnsDoh"`
+	Fragment          bool           `json:"fragmentation"`
+	KillSwitch        bool           `json:"killSwitch"`
+	AutoProfileIDs    []string       `json:"autoProfileIds"`
+	Masked            bool           `json:"masked"`
+	PingRun           uint32         `json:"pingRun"`
+	PingMethod        string         `json:"pingMethod"`
+	RouteMode         string         `json:"routeMode"`
+	DirectDomains     []string       `json:"directDomains"`
+	GeoIPURL          string         `json:"geoIpUrl"`
+	GeoSiteURL        string         `json:"geoSiteUrl"`
+	ConnectionMode    string         `json:"connectionMode"`
+	AutoReconnect     bool           `json:"autoReconnect"`
+	Data              string         `json:"data"`
 }
 
 type connectionInfo struct {
@@ -59,7 +61,14 @@ func connectionInfoForProfile(profile Profile) connectionInfo {
 }
 
 type worker struct {
+	pool          []Profile
+	guardProfiles []Profile
+	pingRun       uint32
+	pingCancel    context.CancelFunc
+	pingDone      chan struct{}
+	recent        []string
 	instance      *core.Instance
+	tunnelID      uint64
 	profiles      []Profile
 	activeProfile connectionInfo
 	activeMu      sync.RWMutex
@@ -76,6 +85,8 @@ type worker struct {
 	healthCancel     context.CancelFunc
 	healthWG         sync.WaitGroup
 	internal         chan request
+	retryMu          sync.Mutex
+	retryCancel      context.CancelFunc
 	reconnectTimer   *time.Timer
 	reconnectAttempt int
 	enc              *json.Encoder
@@ -187,29 +198,39 @@ func (w *worker) startAutoMonitor(parent context.Context, instance *core.Instanc
 		}
 	}()
 }
-func (w *worker) closeTunnel(preserveKillSwitch bool) error {
+func (w *worker) closeTunnel(preserveNetwork bool) error {
+	w.stopPing()
+	w.pool = nil
+	if !preserveNetwork {
+		w.guardProfiles = nil
+	}
 	w.stopHealthMonitor()
 	w.stopAutoMonitor()
 	w.stopTrafficMonitor()
 	w.clearActiveProfile()
 	var closeErr error
-	if w.proxyRestore != nil {
+	if w.proxyRestore != nil && !preserveNetwork {
 		w.logf("restoring the previous system proxy settings")
 		closeErr = w.proxyRestore()
 		w.proxyRestore = nil
 	}
 	if w.instance == nil {
-		if w.killSwitch != nil && !preserveKillSwitch {
+		if w.killSwitch != nil && !preserveNetwork {
 			w.logf("disabling kill switch WFP policy")
-			closeErr = w.killSwitch.Close()
+			closeErr = errors.Join(closeErr, w.killSwitch.Close())
 			w.killSwitch = nil
 		}
 		return closeErr
 	}
 	v := w.instance
+	tunnel := w.tunnelID
+	w.tunnelID = 0
 	w.instance = nil
 	closeErr = errors.Join(closeErr, w.closeInstance(v))
-	if w.killSwitch != nil && !preserveKillSwitch {
+	if tunnel != 0 {
+		closeErr = errors.Join(closeErr, verifyTunnelClosed(tunnel))
+	}
+	if w.killSwitch != nil && !preserveNetwork {
 		w.logf("disabling kill switch WFP policy")
 		closeErr = errors.Join(closeErr, w.killSwitch.Close())
 		w.killSwitch = nil
@@ -282,6 +303,11 @@ func profilesByID(profiles []Profile, ids []string) []Profile {
 }
 
 func (w *worker) connect(ctx context.Context, r request) error {
+	return w.connectAttempt(ctx, ctx, r)
+}
+
+// The retry deadline must not cancel monitors on a successful connection.
+func (w *worker) connectAttempt(ctx, parent context.Context, r request) error {
 	id, dnsID, customDNS, autoProfileIDs, directDomains := r.ProfileID, r.DNS, r.DNSServers, r.AutoProfileIDs, r.DirectDomains
 	dnsDoH, routeMode, geoIPURL, geoSiteURL := r.DNSDoH, r.RouteMode, r.GeoIPURL, r.GeoSiteURL
 	fragmentation, killSwitch := r.Fragment, r.KillSwitch
@@ -297,6 +323,11 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		return routingErr
 	}
 	routing.Proxy = r.ConnectionMode == "proxy"
+	if err := routing.configureNetwork(r.Network, killSwitch); err != nil {
+		return err
+	}
+	switching := w.instance != nil && r.Method == "switch"
+	ctx = context.WithValue(ctx, endpointCacheKey{}, &endpointLookups{preferIPv6: r.Network.PreferIPv6})
 	if killSwitch && routing.Proxy {
 		w.logf("connect rejected: kill switch needs the TUN mode")
 		return errors.New("Kill Switch работает только в режиме TUN. Выключите его или смените режим подключения")
@@ -310,31 +341,45 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		w.logf("connect rejected: unsupported platform=%s", runtime.GOOS)
 		return errors.New("Эта сборка клиента поддерживает TUN только на Windows")
 	}
-	if w.instance != nil {
-		return errors.New("Сначала отключите текущее соединение")
+	if !switching {
+		if w.instance != nil {
+			return errors.New("Сначала отключите текущее соединение")
+		}
+		w.clearActiveProfile()
 	}
-	w.clearActiveProfile()
 	var selected *Profile
-	isAuto := isAutoProfileID(id)
+	candidates, strategy := connectionCandidates(w.profiles, id, autoProfileIDs)
+	isAuto := strategy != ""
+	routing.BalanceStrategy = strategy
 	var autoProfiles []Profile
 	var allowedEndpoints []proxyEndpoint
-	if isAuto {
-		candidates := profilesByID(w.profiles, autoProfileIDs)
-		if id == autoNoRUProfileID {
-			candidates = withoutRussianProfiles(candidates)
+	// While WFP blocks the physical network the OS resolver is unavailable.
+	// Retry only peers already prepared and authorized for this session.
+	if !switching && w.killSwitch != nil && len(w.guardProfiles) > 0 {
+		allowed := make([]string, 0, len(candidates))
+		for _, p := range candidates {
+			allowed = append(allowed, p.ID)
 		}
+		if len(allowed) > 0 {
+			candidates = profilesByID(w.guardProfiles, allowed)
+		}
+	}
+	if isAuto {
 		if len(autoProfileIDs) > 0 && len(candidates) == 0 {
 			w.logf("auto group rejected: none of requested profiles exist requested=%d", len(autoProfileIDs))
 			return errors.New("В выбранном Auto не осталось подходящих серверов из текущей подписки")
 		}
 		w.logf("auto selection started profiles=%d restricted=%t", len(candidates), len(autoProfileIDs) > 0)
-		options := pingOptions{}
-		if w.killSwitch != nil {
+		candidates = prioritizeCandidates(candidates, w.recent)
+		options := pingOptions{Fragmentation: fragmentation}
+		if switching || w.killSwitch != nil {
 			options.OutboundInterface, err = physicalOutboundInterface()
 			if err != nil {
-				return errors.New("Kill Switch не нашёл физический сетевой интерфейс для переключения")
+				return errors.New("Не найден сетевой интерфейс для переключения")
 			}
-			options.AllowEndpoint = w.killSwitch.AllowEndpoint
+			if w.killSwitch != nil {
+				options.AllowEndpoint = w.killSwitch.AllowEndpoint
+			}
 		}
 		results := pingProfilesWithMethodOptions(ctx, candidates, "auto", options)
 		_, best, ok := fastestProfile(candidates, results)
@@ -351,18 +396,14 @@ func (w *worker) connect(ctx context.Context, r request) error {
 			return errors.New("Авто не удалось подготовить серверы до запуска TUN")
 		}
 		for _, name := range skipped {
-			w.logf("auto observer skipped unresolved profile name=%q", name)
+			w.logf("auto observer skipped invalid or unresolved profile name=%q", name)
 		}
 		selected = &autoProfiles[0]
+		routing.UseBackupProbe = best.backupProbe
 		w.logf("auto selection completed profile_id=%s name=%q latency_ms=%d", selected.ID, selected.Name, best.LatencyMS)
 		w.logf("continuous auto monitor prepared candidates=%d interval=%s", len(autoProfiles), autoProbeInterval)
-	} else {
-		for i := range w.profiles {
-			if w.profiles[i].ID == id {
-				selected = &w.profiles[i]
-				break
-			}
-		}
+	} else if len(candidates) != 0 {
+		selected = &candidates[0]
 	}
 	if selected == nil {
 		w.logf("connect rejected: profile not found")
@@ -370,9 +411,11 @@ func (w *worker) connect(ctx context.Context, r request) error {
 	}
 	w.logf("profile selected name=%q protocol=%s transport=%s endpoint=%s", selected.Name, selected.Protocol, selected.Transport, net.JoinHostPort(selected.Address, strconv.Itoa(selected.Port)))
 	if routing.Proxy {
-		if err := localProxyPortsFree(); err != nil {
-			w.logf("system proxy ports busy: %v", err)
-			return err
+		if !switching {
+			if err := localProxyPortsFree(); err != nil {
+				w.logf("system proxy ports busy: %v", err)
+				return err
+			}
 		}
 	} else if err := checkPlatform(); err != nil {
 		w.logf("platform check failed: %v", err)
@@ -388,42 +431,61 @@ func (w *worker) connect(ctx context.Context, r request) error {
 	}
 	w.logf("endpoint bootstrap DNS passed host=%s candidates=%s", bootstrap.OriginalAddress, strings.Join(bootstrap.Candidates, ","))
 	pingCtx, pingCancel := context.WithTimeout(ctx, 6*time.Second)
-	pingOptions := pingOptions{}
-	if w.killSwitch != nil {
+	pingOptions := pingOptions{Fragmentation: fragmentation}
+	if switching || w.killSwitch != nil {
 		pingOptions.OutboundInterface, e = physicalOutboundInterface()
 		if e != nil {
 			pingCancel()
-			return errors.New("Kill Switch не нашёл физический сетевой интерфейс для переключения")
+			return errors.New("Не найден сетевой интерфейс для переключения")
 		}
-		pingOptions.AllowEndpoint = w.killSwitch.AllowEndpoint
+		if w.killSwitch != nil {
+			pingOptions.AllowEndpoint = w.killSwitch.AllowEndpoint
+		}
 	}
 	var latency int64
 	var pingErr error
-	for index, candidate := range bootstrap.Candidates {
-		if candidate != resolved.Address {
-			originalHost := bootstrap.OriginalAddress
-			if net.ParseIP(originalHost) != nil {
-				originalHost = ""
-			}
-			resolved, e = profileWithEndpoint(*selected, candidate, originalHost)
-			if e != nil {
-				pingErr = e
+	// Auto already completed an HTTPS request via this exact address.
+	if !isAuto {
+		for index, candidate := range bootstrap.Candidates {
+			if pingCtx.Err() != nil {
+				pingErr = pingCtx.Err()
 				break
 			}
+			if candidate != resolved.Address {
+				originalHost := bootstrap.OriginalAddress
+				if net.ParseIP(originalHost) != nil {
+					originalHost = ""
+				}
+				resolved, e = profileWithEndpoint(*selected, candidate, originalHost)
+				if e != nil {
+					pingErr = e
+					break
+				}
+			}
+			endpoint := net.JoinHostPort(resolved.Address, strconv.Itoa(resolved.Port))
+			w.logf("endpoint bootstrap check started protocol=%s endpoint=%s candidate=%d/%d", selected.Protocol, endpoint, index+1, len(bootstrap.Candidates))
+			// Leave time for the next address even if the first TLS handshake stalls.
+			deadline, _ := pingCtx.Deadline()
+			budget := time.Until(deadline)
+			if index == 0 && len(bootstrap.Candidates) > 1 {
+				budget /= 2
+			}
+			attempt, done := context.WithTimeout(pingCtx, budget)
+			if switching {
+				latency, _, pingErr = httpPingResolved(attempt, resolved, "auto", pingOptions)
+			} else if selected.Protocol == "hysteria" {
+				latency, _, pingErr = httpPingResolved(attempt, resolved, "head", pingOptions)
+			} else {
+				latency, _, pingErr = tcpPingEndpointWithOptions(attempt, resolved.Address, resolved.Port, pingOptions)
+			}
+			done()
+			if pingErr == nil {
+				bootstrap.SelectedAddress = candidate
+				w.logf("endpoint bootstrap check passed protocol=%s endpoint=%s latency_ms=%d", selected.Protocol, endpoint, latency)
+				break
+			}
+			w.logf("endpoint bootstrap candidate failed protocol=%s endpoint=%s error=%v", selected.Protocol, endpoint, pingErr)
 		}
-		endpoint := net.JoinHostPort(resolved.Address, strconv.Itoa(resolved.Port))
-		w.logf("endpoint bootstrap check started protocol=%s endpoint=%s candidate=%d/%d", selected.Protocol, endpoint, index+1, len(bootstrap.Candidates))
-		if selected.Protocol == "hysteria" {
-			latency, _, pingErr = httpPingProfileWithOptions(pingCtx, resolved, "head", pingOptions)
-		} else {
-			latency, _, pingErr = tcpPingEndpointWithOptions(pingCtx, resolved.Address, resolved.Port, pingOptions)
-		}
-		if pingErr == nil {
-			bootstrap.SelectedAddress = candidate
-			w.logf("endpoint bootstrap check passed protocol=%s endpoint=%s latency_ms=%d", selected.Protocol, endpoint, latency)
-			break
-		}
-		w.logf("endpoint bootstrap candidate failed protocol=%s endpoint=%s error=%v", selected.Protocol, endpoint, pingErr)
 	}
 	pingCancel()
 	if pingErr != nil {
@@ -469,26 +531,48 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		w.logf("configuration generation failed: %v", e)
 		return errors.New("Не удалось создать конфигурацию")
 	}
-	w.setState("connecting")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	conf, e := core.LoadConfig("json", bytes.NewReader(config))
 	if e != nil {
 		w.logf("Xray configuration rejected: %v", e)
-		w.setState("disconnected")
 		return errors.New("Xray отклонил конфигурацию сервера")
+	}
+	if switching {
+		if err := w.checkProxyOwnership(); err != nil {
+			return err
+		}
+		w.setState("disconnecting")
+		// Keep WinINET pointing at the loopback proxy while replacing its
+		// listener, so browsers do not briefly fall back to direct access.
+		if err := w.closeTunnel(killSwitch || routing.Proxy && r.Network.LAN == w.lastConnect.Network.LAN); err != nil {
+			return err
+		}
+	}
+	if w.state != "reconnecting" {
+		w.setState("connecting")
 	}
 	instance, e := core.New(conf)
 	if e != nil {
 		w.logf("Xray instance creation failed: %v", e)
-		w.setState("disconnected")
+		if w.killSwitch == nil && w.state != "reconnecting" {
+			w.setState("disconnected")
+		}
 		return errors.New("Не удалось создать Xray TUN. Проверьте права администратора и wintun.dll")
 	}
 	w.instance = instance
 	w.logf("starting Xray instance and Wintun adapter")
 	if e = instance.Start(); e != nil {
 		w.logf("Xray start failed: %v", e)
-		_ = w.close()
-		w.setState("disconnected")
+		_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
+		if w.killSwitch == nil && w.state != "reconnecting" {
+			w.setState("disconnected")
+		}
 		return errors.New("Ошибка запуска TUN. Проверьте права администратора и сетевые адаптеры")
+	}
+	if !routing.Proxy {
+		w.tunnelID = activeTunnelID()
 	}
 	if killSwitch {
 		if w.killSwitch == nil {
@@ -509,8 +593,10 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		}
 		if e != nil {
 			w.logf("kill switch activation failed: %v", e)
-			_ = w.close()
-			w.setState("disconnected")
+			_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
+			if w.killSwitch == nil && w.state != "reconnecting" {
+				w.setState("disconnected")
+			}
 			return errors.New("Не удалось включить Kill Switch. Соединение остановлено без изменения сети")
 		}
 		w.logf("kill switch WFP policy enabled tunnel=ShadowVPN endpoints=%d", len(allowedEndpoints))
@@ -522,34 +608,63 @@ func (w *worker) connect(ctx context.Context, r request) error {
 	e = probeThroughInstance(probeCtx, instance, 24*time.Second)
 	if e != nil {
 		w.logf("connectivity probe failed: %v", e)
-		_ = w.close()
-		w.setState("disconnected")
+		_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
+		if w.killSwitch == nil && w.state != "reconnecting" {
+			w.setState("disconnected")
+		}
 		return errors.New("TUN запущен, но проверка интернета через сервер не прошла. Соединение отключено")
 	}
 	w.logf("connectivity probe passed; tunnel is ready")
-	if routing.Proxy {
-		restore, proxyErr := enableSystemProxy(localHTTPPort, localSocksPort)
-		if proxyErr != nil {
-			w.logf("system proxy activation failed: %v", proxyErr)
+	if routing.Proxy && w.proxyRestore != nil {
+		if err := w.checkProxyOwnership(); err != nil {
 			_ = w.close()
 			w.setState("disconnected")
+			return err
+		}
+	} else if routing.Proxy {
+		restore, proxyErr := enableSystemProxy(localHTTPPort, localSocksPort, r.Network.LAN)
+		if proxyErr != nil {
+			w.logf("system proxy activation failed: %v", proxyErr)
+			_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
+			if w.killSwitch == nil && w.state != "reconnecting" {
+				w.setState("disconnected")
+			}
 			return errors.New("Не удалось включить системный прокси Windows")
 		}
 		w.proxyRestore = restore
 		w.logf("system proxy enabled http=127.0.0.1:%d socks=127.0.0.1:%d", localHTTPPort, localSocksPort)
 	}
-	w.setActiveProfile(*selected)
+	if isAuto && strategy != "leastping" {
+		// Per-connection strategies have no single active peer.
+		for _, group := range w.profiles {
+			if group.ID == id {
+				w.setActiveProfile(group)
+				break
+			}
+		}
+	} else {
+		w.setActiveProfile(*selected)
+	}
 	w.setState("connected")
-	w.startTrafficMonitor(ctx, instance, routing.inboundTags())
-	if isAuto {
+	w.pool = autoProfiles
+	if killSwitch {
+		w.guardProfiles = autoProfiles
+		if !isAuto {
+			w.guardProfiles = []Profile{resolved}
+		}
+	}
+	w.recent = rememberCandidate(w.recent, selected.ID)
+	w.startTrafficMonitor(parent, instance, routing.inboundTags())
+	if strategy == "leastping" {
 		w.logf("continuous auto fallback active candidates=%d interval=%s", len(autoProfiles), autoProbeInterval)
-		w.startAutoMonitor(ctx, instance, autoProfiles, *selected)
+		w.startAutoMonitor(parent, instance, autoProfiles, *selected)
 	}
 	saved := r
 	saved.ID = 0
+	saved.Method = "connect"
 	w.lastConnect = &saved
 	if r.AutoReconnect {
-		w.startHealthMonitor(ctx, instance)
+		w.startHealthMonitor(parent, instance)
 	}
 	return nil
 }
@@ -569,30 +684,10 @@ func instanceDial(instance *core.Instance) func(context.Context, string, string)
 		if err != nil {
 			return nil, err
 		}
-		return core.Dial(c, instance, dest)
+		return core.Dial(session.ContextWithInbound(c, &session.Inbound{Tag: probeInboundTag}), instance, dest)
 	}
 }
 
-// probeThroughInstance makes a real HTTPS request through Xray's dispatcher,
-// not the system's direct connection.
-func probeThroughInstance(ctx context.Context, instance *core.Instance, timeout time.Duration) error {
-	transport := &http.Transport{DialContext: instanceDial(instance), TLSHandshakeTimeout: timeout}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: timeout}
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://www.gstatic.com/generate_204", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
-	}
-	return nil
-}
 func normalizedSyncTrigger(reason string) string {
 	switch reason {
 	case "startup", "automatic", "cache":
@@ -602,13 +697,48 @@ func normalizedSyncTrigger(reason string) string {
 }
 
 func main() {
-	enc := json.NewEncoder(os.Stdout)
+	if len(os.Args) > 1 {
+		if err := runServiceMode(os.Args[1]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	out := os.Stdout
 	// Reserve stdout exclusively for JSON IPC; core diagnostics must never corrupt it.
 	os.Stdout = os.Stderr
 	diag := log.New(os.Stderr, "", log.Ldate|log.Ltime|log.Lmicroseconds|log.LUTC)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	w := &worker{enc: enc, state: "disconnected", diag: diag}
+	runWorker(ctx, os.Stdin, out, diag)
+}
+
+func runWorker(parent context.Context, input, output *os.File, diag *log.Logger) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	w := &worker{enc: json.NewEncoder(output), state: "disconnected", diag: diag}
+	// The old process may still be releasing Wintun after the UI crashed.
+	// Never sweep another live worker's proxy, adapter or WFP state.
+	release, err := claimNetwork(ctx)
+	if err != nil {
+		w.logf("cannot acquire network ownership: %v", err)
+		return
+	}
+	defer release()
+	// Also cover stalls before the command loop reaches its deferred shutdown.
+	stopped := make(chan struct{})
+	defer close(stopped)
+	go func() {
+		select {
+		case <-stopped:
+			return
+		case <-ctx.Done():
+		}
+		select {
+		case <-stopped:
+		case <-time.After(tunnelCloseTimeout + 8*time.Second):
+			exitProcess(4)
+		}
+	}()
 	defer w.shutdown()
 	w.logf("Go core started version=%s os=%s arch=%s pid=%d", core.Version(), runtime.GOOS, runtime.GOARCH, os.Getpid())
 	if err := cleanupStaleNetworkState(w.logf); err != nil {
@@ -620,12 +750,15 @@ func main() {
 	w.internal = make(chan request)
 	go func() {
 		defer cancel()
-		scanner := bufio.NewScanner(os.Stdin)
+		scanner := bufio.NewScanner(input)
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
 		for scanner.Scan() {
 			var r request
 			if json.Unmarshal(scanner.Bytes(), &r) != nil {
 				continue
+			}
+			if r.Method == "disconnect" || r.Method == "shutdown" {
+				w.interruptRetry()
 			}
 			// The settings vault is plain file work: answer it here so a long
 			// connect in the worker loop never delays saving the UI's state.
@@ -653,6 +786,10 @@ func main() {
 		case r := <-requests:
 			var result any = map[string]any{}
 			var err error
+			switch r.Method {
+			case "disconnect", "switch", "connect", "ping", "diagnose", "import", "importMany", "shutdown":
+				w.stopPing()
+			}
 			switch r.Method {
 			case "deviceInfo":
 				result = currentDeviceInfo()
@@ -708,7 +845,7 @@ func main() {
 					var ps []Profile
 					var sources []subscriptionSourceStatus
 					var skipped int
-					ps, sources, skipped, err = fetchSubscriptions(ctx, r.URLs, trigger == "cache", w.logf)
+					ps, sources, skipped, err = fetchSubscriptions(ctx, r.URLs, r.ExcludeDuplicates, trigger == "cache", w.logf)
 					if err == nil {
 						w.profiles = ps
 						result = map[string]any{"profiles": profilesForRenderer(ps), "skipped": skipped, "sources": sources}
@@ -726,33 +863,36 @@ func main() {
 					}
 				}
 			case "connect":
-				w.cancelReconnect()
-				if w.state == "reconnecting" {
-					_ = w.close()
+				if w.instance != nil || w.state == "reconnecting" {
+					err = errors.New("Сначала отключите текущее соединение")
+					break
 				}
+				w.cancelReconnect()
 				err = w.connect(ctx, r)
+				if err != nil && w.killSwitch != nil {
+					_ = w.close()
+					w.setState("disconnected")
+				}
 				if err == nil {
 					result = w.currentActiveProfile()
 				}
 			case "switch":
-				w.logf("server switch requested profile_id=%s", r.ProfileID)
-				if w.instance == nil {
-					err = errors.New("VPN уже отключён")
-				} else {
-					w.setState("disconnecting")
-					err = w.closeTunnel(true)
-					if err == nil {
-						w.setState("connecting")
-						err = w.connect(ctx, r)
-					}
-					if err == nil {
-						result = w.currentActiveProfile()
-						w.logf("server switch completed profile_id=%s", r.ProfileID)
-					} else {
-						_ = w.close()
-						w.setState("disconnected")
-						w.logf("server switch failed: %v", err)
-					}
+				err = w.switchServer(ctx, r)
+				if err == nil {
+					result = w.currentActiveProfile()
+				}
+			case "prepareGeo":
+				err = w.prefetchGeo(ctx, r)
+				if err == nil {
+					continue
+				}
+			case "networkAudit":
+				result, err = w.auditNetwork()
+			case "routeCheck":
+				result, err = w.checkRoute(r.Data)
+			case "stopPing":
+				if r.PingRun == w.pingRun {
+					w.stopPing()
 				}
 			case "ping":
 				method := strings.ToLower(r.PingMethod)
@@ -763,7 +903,7 @@ func main() {
 				if len(w.profiles) == 0 {
 					err = errors.New("Сначала добавьте подписку")
 				} else {
-					options := pingOptions{}
+					options := pingOptions{Run: r.PingRun}
 					if w.instance != nil {
 						options.OutboundInterface, err = physicalOutboundInterface()
 						if err == nil && w.killSwitch != nil {
@@ -774,9 +914,10 @@ func main() {
 						}
 					}
 					if err == nil {
-						result = pingProfilesWithAutoMethodOptions(ctx, w.profiles, method, options)
+						w.startPing(ctx, r.ID, method, options)
+						continue
 					}
-					w.logf("latency test completed method=%s", method)
+					w.logf("latency test failed: %v", err)
 				}
 			case "diagnose":
 				w.logf("connection check requested profile_id=%s connected=%t", r.ProfileID, w.instance != nil)
@@ -796,7 +937,7 @@ func main() {
 				w.setState("disconnected")
 				if err != nil {
 					w.logf("disconnect failed: %v", err)
-					err = errors.New("Не удалось полностью закрыть TUN. Проверьте сетевой адаптер ShadowVPN")
+					err = errors.New("Не удалось полностью восстановить настройки сети. Проверьте системный прокси и адаптер ShadowVPN")
 				} else {
 					w.logf("Xray instance and TUN adapter closed")
 				}

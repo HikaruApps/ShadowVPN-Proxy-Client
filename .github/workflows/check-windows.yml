@@ -1,0 +1,96 @@
+name: Windows checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CGO_ENABLED: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+      - name: Test renderer
+        shell: pwsh
+        run: |
+          foreach ($test in Get-ChildItem scripts/test-*.cjs) {
+            node $test.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Test Windows core
+        working-directory: backend
+        run: go test -count=1 -mod=readonly -timeout 3m ./...
+      - name: Exercise isolated Wintun routes and validate WFP transaction
+        working-directory: backend
+        shell: pwsh
+        env:
+          SHADOWVPN_TEST_ADAPTER: '1'
+        run: |
+          go test -mod=readonly -c -o ../bin/network.test.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output = & ../bin/network.test.exe '-test.run=^TestIsolatedWintunAndWFP$' '-test.timeout=90s' '-test.v' 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $details = ($output | Select-Object -First 18) -join ' | '
+            Write-Host "::error title=Windows adapter test::$details"
+            exit $code
+          }
+      - name: Build core
+        working-directory: backend
+        run: go build -mod=readonly -trimpath -ldflags '-s -w' -o ../bin/shadowvpn-core.exe .
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Test Rust bridge
+        working-directory: src-tauri
+        run: cargo test --locked --no-default-features --lib
+      - name: Install pinned Tauri CLI
+        run: npm ci
+      - name: Build portable desktop
+        run: npm run build:portable -- --ci -- --locked
+      # Stage the ordinary client before rebuilding the same executable with
+      # service-client. Include only runtime files, never the test binary.
+      - name: Prepare Windows test package
+        id: portable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          "name=ShadowVPN-$version-windows-x64-portable" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Path portable/bin | Out-Null
+          Copy-Item src-tauri/target/release/shadowvpn.exe portable/
+          Copy-Item bin/shadowvpn-core.exe, bin/wintun.dll portable/bin/
+          Copy-Item LICENSE portable/
+          Copy-Item licenses portable/ -Recurse
+          foreach ($file in 'shadowvpn.exe', 'bin/shadowvpn-core.exe', 'bin/wintun.dll') {
+            if ((Get-Item "portable/$file").Length -eq 0) { throw "Empty runtime file: $file" }
+          }
+      - name: Build unprivileged desktop
+        run: npm run build:portable -- --ci --features service-client -- --locked
+      - name: Upload portable Windows client
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.portable.outputs.name }}
+          path: portable/
+          if-no-files-found: error
+          retention-days: 14
