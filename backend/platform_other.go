@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net"
 	"time"
@@ -36,3 +37,5 @@ func (w *worker) auditNetwork() (string, error) {
 }
 
 func runServiceMode(string) error { return errors.New("Windows required") }
+
+func claimNetwork(context.Context) (func(), error) { return func() {}, nil }

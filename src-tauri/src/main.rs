@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde_json::{json, Value};
-use shadowvpn::backend::{terminate_stale_cores, Backend};
+use shadowvpn::backend::Backend;
 use shadowvpn::settings::{valid_https_endpoint, validate_dns_request};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -640,9 +640,6 @@ fn main() {
             let connect_menu_item = connect_item.clone();
             let disconnect_menu_item = disconnect_item.clone();
             let spawner: Spawner = Box::new(move || {
-                if !cfg!(feature = "service-client") {
-                    terminate_stale_cores(&executable);
-                }
                 let state_handle = handle.clone();
                 let profile_handle = handle.clone();
                 let traffic_handle = handle.clone();

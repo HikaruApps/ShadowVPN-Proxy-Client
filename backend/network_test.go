@@ -277,3 +277,40 @@ func TestGuardSurvivesOnlyPreservingClose(t *testing.T) {
 		t.Fatal("retained endpoints across sessions")
 	}
 }
+
+func TestDisconnectInterruptsRetryOnly(t *testing.T) {
+	var w worker
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempt, finish := w.beginRetry(parent)
+	go w.interruptRetry()
+	select {
+	case <-attempt.Done():
+	case <-time.After(time.Second):
+		t.Fatal("disconnect did not interrupt retry")
+	}
+	finish()
+	if parent.Err() != nil {
+		t.Fatal("canceled worker instead of attempt")
+	}
+	w.interruptRetry()
+	next, end := w.beginRetry(parent)
+	defer end()
+	if next.Err() != nil {
+		t.Fatal("new attempt was interrupted")
+	}
+}
+
+func TestProxyPreservedOnlyDuringHandoff(t *testing.T) {
+	calls := 0
+	w := worker{proxyRestore: func() error { calls++; return nil }}
+	if err := w.closeTunnel(true); err != nil || calls != 0 {
+		t.Fatal("restored proxy during handoff")
+	}
+	if err := w.close(); err != nil || calls != 1 {
+		t.Fatal("proxy not restored after handoff")
+	}
+	if err := w.close(); err != nil || calls != 1 {
+		t.Fatal("repeated restore")
+	}
+}

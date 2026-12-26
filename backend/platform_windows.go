@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -32,6 +33,38 @@ type killSwitchGuard struct {
 	mu          sync.Mutex
 	endpoints   map[proxyEndpoint]struct{}
 	tunnels     map[uint64]struct{}
+}
+
+// A named kernel object lives until its last handle closes. Using existence
+// rather than thread ownership keeps this independent of Go's scheduler.
+func claimNetwork(ctx context.Context) (func(), error) {
+	return claimWorker(ctx, `Global\HikaruApps.ShadowVPN.Network`)
+}
+
+func claimWorker(ctx context.Context, name string) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	key, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		h, err := windows.CreateMutex(nil, false, key)
+		if err == nil {
+			return func() { windows.CloseHandle(h) }, nil
+		}
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return nil, err
+		}
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func checkPlatform() error {

@@ -35,6 +35,9 @@ func (w *worker) switchInPool(ctx context.Context, r request, test func(context.
 		if err := test(probe); err != nil {
 			return true, errors.New("Новый сервер не ответил. Сохранено текущее подключение")
 		}
+		if err := w.checkProxyOwnership(); err != nil {
+			return true, err
+		}
 		if err := router.SetOverrideTarget("shadow-auto", tag); err != nil {
 			return false, nil
 		}

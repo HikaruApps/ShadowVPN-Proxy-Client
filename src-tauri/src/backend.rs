@@ -106,36 +106,6 @@ fn normalized_traffic(value: &Value) -> Option<Value> {
     }))
 }
 
-/// A core that hung (or whose parent crashed) keeps the Wintun adapter and the
-/// Kill Switch WFP session alive, which blocks all traffic for the new core
-/// until a reboot. The app is single-instance, so any running core is stale.
-#[cfg(windows)]
-pub fn terminate_stale_cores(executable: &Path) -> bool {
-    use std::os::windows::process::CommandExt;
-    let Some(name) = executable.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let killed = Command::new("taskkill")
-        .args(["/F", "/T", "/IM", name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x08000000)
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if killed {
-        // Let Windows tear down the process-owned adapter and WFP session.
-        thread::sleep(Duration::from_millis(800));
-    }
-    killed
-}
-
-#[cfg(not(windows))]
-pub fn terminate_stale_cores(_executable: &Path) -> bool {
-    false
-}
-
 impl Backend {
     pub fn spawn(
         executable: &Path,

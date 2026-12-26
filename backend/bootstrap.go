@@ -65,28 +65,47 @@ func resolveProfileEndpoint(ctx context.Context, profile Profile) (Profile, endp
 	if err != nil {
 		return Profile{}, info, fmt.Errorf("не удалось разрешить домен VPN-сервера: %w", err)
 	}
-	info.Candidates = uniqueEndpointIPs(addresses)
-	if cache, ok := ctx.Value(endpointCacheKey{}).(*endpointLookups); ok && cache.preferIPv6 {
-		for i, ip := range info.Candidates {
-			if strings.Contains(ip, ":") {
-				info.Candidates = append(info.Candidates[i:], info.Candidates[:i]...)
-				break
-			}
-		}
-	}
+	cache, _ := ctx.Value(endpointCacheKey{}).(*endpointLookups)
+	info.Candidates = probeOrder(uniqueEndpointIPs(addresses), cache != nil && cache.preferIPv6)
 	if len(info.Candidates) == 0 {
 		return Profile{}, info, errors.New("DNS не вернул IP-адрес VPN-сервера")
 	}
 
-	// IPv4 is preferred on Windows because many client networks advertise IPv6
-	// without providing a usable upstream route. uniqueEndpointIPs orders IPv4
-	// candidates first and keeps IPv6 as a fallback.
 	info.SelectedAddress = info.Candidates[0]
 	resolved, err := profileWithEndpoint(profile, info.SelectedAddress, host)
 	if err != nil {
 		return Profile{}, info, err
 	}
 	return resolved, info, nil
+}
+
+// Probe the other family before exhausting a long list of unreachable
+// addresses. Keep DNS order within each family.
+func probeOrder(addresses []string, preferIPv6 bool) []string {
+	split := len(addresses)
+	for i, address := range addresses {
+		if strings.Contains(address, ":") {
+			split = i
+			break
+		}
+	}
+	if split == 0 || split == len(addresses) {
+		return addresses
+	}
+	first, second := addresses[:split], addresses[split:]
+	if preferIPv6 {
+		first, second = second, first
+	}
+	ordered := make([]string, 0, len(addresses))
+	for i := 0; i < max(len(first), len(second)); i++ {
+		if i < len(first) {
+			ordered = append(ordered, first[i])
+		}
+		if i < len(second) {
+			ordered = append(ordered, second[i])
+		}
+	}
+	return ordered
 }
 
 func uniqueEndpointIPs(addresses []net.IPAddr) []string {

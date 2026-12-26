@@ -121,3 +121,19 @@ func TestResolveProfileEndpointSkipsDNSForLiteralIP(t *testing.T) {
 		t.Fatalf("unexpected bootstrap result: %#v %#v", resolved, info)
 	}
 }
+
+func TestProbeOrder(t *testing.T) {
+	v4a, v4b, v6a, v6b, v6c := "192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2", "2001:db8::3"
+	ips := []string{v4a, v4b, v6a, v6b, v6c}
+	for _, tc := range []struct {
+		prefer6 bool
+		want    []string
+	}{
+		{false, []string{v4a, v6a, v4b, v6b, v6c}},
+		{true, []string{v6a, v4a, v6b, v4b, v6c}},
+	} {
+		if got := probeOrder(ips, tc.prefer6); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("got %v, want %v", got, tc.want)
+		}
+	}
+}

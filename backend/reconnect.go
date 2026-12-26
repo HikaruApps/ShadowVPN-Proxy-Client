@@ -120,6 +120,29 @@ func (w *worker) stopHealthMonitor() {
 	w.healthWG.Wait()
 }
 
+// The IPC reader can interrupt DNS/HTTPS waits even while the command loop
+// is busy reconnecting. Only the loop itself tears down Xray and WFP.
+func (w *worker) beginRetry(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	w.retryMu.Lock()
+	w.retryCancel = cancel
+	w.retryMu.Unlock()
+	return ctx, func() {
+		w.retryMu.Lock()
+		w.retryCancel = nil
+		w.retryMu.Unlock()
+		cancel()
+	}
+}
+
+func (w *worker) interruptRetry() {
+	w.retryMu.Lock()
+	defer w.retryMu.Unlock()
+	if w.retryCancel != nil {
+		w.retryCancel()
+	}
+}
+
 // cancelReconnect stops a pending retry; the user's own connect or disconnect
 // takes over. Forgetting lastConnect also voids a retry whose timer already
 // fired and is waiting to be read.
@@ -145,6 +168,8 @@ func (w *worker) reconnect(ctx context.Context, reason string) {
 		return
 	}
 	last := *w.lastConnect
+	attempt, finish := w.beginRetry(ctx)
+	defer finish()
 	w.reconnectAttempt++
 	w.logf("auto reconnect attempt=%d reason=%s", w.reconnectAttempt, reason)
 	w.setState("reconnecting")
@@ -152,7 +177,13 @@ func (w *worker) reconnect(ctx context.Context, reason string) {
 	if err := w.closeTunnel(last.KillSwitch); err != nil {
 		w.logf("auto reconnect: closing the old tunnel failed: %v", err)
 	}
-	err := w.connect(ctx, last)
+	if attempt.Err() != nil {
+		return
+	}
+	err := w.connectAttempt(attempt, ctx, last)
+	if attempt.Err() != nil {
+		return
+	}
 	if err == nil {
 		w.logf("auto reconnect completed attempt=%d", w.reconnectAttempt)
 		w.reconnectAttempt = 0

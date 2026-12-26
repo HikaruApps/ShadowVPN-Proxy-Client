@@ -84,6 +84,8 @@ type worker struct {
 	healthCancel     context.CancelFunc
 	healthWG         sync.WaitGroup
 	internal         chan request
+	retryMu          sync.Mutex
+	retryCancel      context.CancelFunc
 	reconnectTimer   *time.Timer
 	reconnectAttempt int
 	enc              *json.Encoder
@@ -300,6 +302,11 @@ func profilesByID(profiles []Profile, ids []string) []Profile {
 }
 
 func (w *worker) connect(ctx context.Context, r request) error {
+	return w.connectAttempt(ctx, ctx, r)
+}
+
+// The retry deadline must not cancel monitors on a successful connection.
+func (w *worker) connectAttempt(ctx, parent context.Context, r request) error {
 	id, dnsID, customDNS, autoProfileIDs, directDomains := r.ProfileID, r.DNS, r.DNSServers, r.AutoProfileIDs, r.DirectDomains
 	dnsDoH, routeMode, geoIPURL, geoSiteURL := r.DNSDoH, r.RouteMode, r.GeoIPURL, r.GeoSiteURL
 	fragmentation, killSwitch := r.Fragment, r.KillSwitch
@@ -319,7 +326,6 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		return err
 	}
 	switching := w.instance != nil && r.Method == "switch"
-	parent := ctx
 	ctx = context.WithValue(ctx, endpointCacheKey{}, &endpointLookups{preferIPv6: r.Network.PreferIPv6})
 	if killSwitch && routing.Proxy {
 		w.logf("connect rejected: kill switch needs the TUN mode")
@@ -442,6 +448,10 @@ func (w *worker) connect(ctx context.Context, r request) error {
 	// Auto already completed an HTTPS request via this exact address.
 	if !isAuto {
 		for index, candidate := range bootstrap.Candidates {
+			if pingCtx.Err() != nil {
+				pingErr = pingCtx.Err()
+				break
+			}
 			if candidate != resolved.Address {
 				originalHost := bootstrap.OriginalAddress
 				if net.ParseIP(originalHost) != nil {
@@ -455,13 +465,21 @@ func (w *worker) connect(ctx context.Context, r request) error {
 			}
 			endpoint := net.JoinHostPort(resolved.Address, strconv.Itoa(resolved.Port))
 			w.logf("endpoint bootstrap check started protocol=%s endpoint=%s candidate=%d/%d", selected.Protocol, endpoint, index+1, len(bootstrap.Candidates))
-			if switching {
-				latency, _, pingErr = httpPingProfileWithOptions(pingCtx, resolved, "auto", pingOptions)
-			} else if selected.Protocol == "hysteria" {
-				latency, _, pingErr = httpPingProfileWithOptions(pingCtx, resolved, "head", pingOptions)
-			} else {
-				latency, _, pingErr = tcpPingEndpointWithOptions(pingCtx, resolved.Address, resolved.Port, pingOptions)
+			// Leave time for the next address even if the first TLS handshake stalls.
+			deadline, _ := pingCtx.Deadline()
+			budget := time.Until(deadline)
+			if index == 0 && len(bootstrap.Candidates) > 1 {
+				budget /= 2
 			}
+			attempt, done := context.WithTimeout(pingCtx, budget)
+			if switching {
+				latency, _, pingErr = httpPingResolved(attempt, resolved, "auto", pingOptions)
+			} else if selected.Protocol == "hysteria" {
+				latency, _, pingErr = httpPingResolved(attempt, resolved, "head", pingOptions)
+			} else {
+				latency, _, pingErr = tcpPingEndpointWithOptions(attempt, resolved.Address, resolved.Port, pingOptions)
+			}
+			done()
 			if pingErr == nil {
 				bootstrap.SelectedAddress = candidate
 				w.logf("endpoint bootstrap check passed protocol=%s endpoint=%s latency_ms=%d", selected.Protocol, endpoint, latency)
@@ -514,6 +532,9 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		w.logf("configuration generation failed: %v", e)
 		return errors.New("Не удалось создать конфигурацию")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	conf, e := core.LoadConfig("json", bytes.NewReader(config))
 	if e != nil {
 		w.logf("Xray configuration rejected: %v", e)
@@ -530,11 +551,13 @@ func (w *worker) connect(ctx context.Context, r request) error {
 			return err
 		}
 	}
-	w.setState("connecting")
+	if w.state != "reconnecting" {
+		w.setState("connecting")
+	}
 	instance, e := core.New(conf)
 	if e != nil {
 		w.logf("Xray instance creation failed: %v", e)
-		if w.killSwitch == nil {
+		if w.killSwitch == nil && w.state != "reconnecting" {
 			w.setState("disconnected")
 		}
 		return errors.New("Не удалось создать Xray TUN. Проверьте права администратора и wintun.dll")
@@ -544,7 +567,7 @@ func (w *worker) connect(ctx context.Context, r request) error {
 	if e = instance.Start(); e != nil {
 		w.logf("Xray start failed: %v", e)
 		_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
-		if w.killSwitch == nil {
+		if w.killSwitch == nil && w.state != "reconnecting" {
 			w.setState("disconnected")
 		}
 		return errors.New("Ошибка запуска TUN. Проверьте права администратора и сетевые адаптеры")
@@ -572,7 +595,7 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		if e != nil {
 			w.logf("kill switch activation failed: %v", e)
 			_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
-			if w.killSwitch == nil {
+			if w.killSwitch == nil && w.state != "reconnecting" {
 				w.setState("disconnected")
 			}
 			return errors.New("Не удалось включить Kill Switch. Соединение остановлено без изменения сети")
@@ -587,7 +610,7 @@ func (w *worker) connect(ctx context.Context, r request) error {
 	if e != nil {
 		w.logf("connectivity probe failed: %v", e)
 		_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
-		if w.killSwitch == nil {
+		if w.killSwitch == nil && w.state != "reconnecting" {
 			w.setState("disconnected")
 		}
 		return errors.New("TUN запущен, но проверка интернета через сервер не прошла. Соединение отключено")
@@ -604,7 +627,7 @@ func (w *worker) connect(ctx context.Context, r request) error {
 		if proxyErr != nil {
 			w.logf("system proxy activation failed: %v", proxyErr)
 			_ = w.closeTunnel(killSwitch || w.proxyRestore != nil)
-			if w.killSwitch == nil {
+			if w.killSwitch == nil && w.state != "reconnecting" {
 				w.setState("disconnected")
 			}
 			return errors.New("Не удалось включить системный прокси Windows")
@@ -684,6 +707,29 @@ func runWorker(parent context.Context, input, output *os.File, diag *log.Logger)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	w := &worker{enc: json.NewEncoder(output), state: "disconnected", diag: diag}
+	// The old process may still be releasing Wintun after the UI crashed.
+	// Never sweep another live worker's proxy, adapter or WFP state.
+	release, err := claimNetwork(ctx)
+	if err != nil {
+		w.logf("cannot acquire network ownership: %v", err)
+		return
+	}
+	defer release()
+	// Also cover stalls before the command loop reaches its deferred shutdown.
+	stopped := make(chan struct{})
+	defer close(stopped)
+	go func() {
+		select {
+		case <-stopped:
+			return
+		case <-ctx.Done():
+		}
+		select {
+		case <-stopped:
+		case <-time.After(tunnelCloseTimeout + 8*time.Second):
+			exitProcess(4)
+		}
+	}()
 	defer w.shutdown()
 	w.logf("Go core started version=%s os=%s arch=%s pid=%d", core.Version(), runtime.GOOS, runtime.GOARCH, os.Getpid())
 	if err := cleanupStaleNetworkState(w.logf); err != nil {
@@ -701,6 +747,9 @@ func runWorker(parent context.Context, input, output *os.File, diag *log.Logger)
 			var r request
 			if json.Unmarshal(scanner.Bytes(), &r) != nil {
 				continue
+			}
+			if r.Method == "disconnect" || r.Method == "shutdown" {
+				w.interruptRetry()
 			}
 			// The settings vault is plain file work: answer it here so a long
 			// connect in the worker loop never delays saving the UI's state.
