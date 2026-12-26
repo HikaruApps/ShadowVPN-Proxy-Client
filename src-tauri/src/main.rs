@@ -13,7 +13,11 @@ use tauri::{
 };
 use tauri_plugin_updater::UpdaterExt;
 
-const AUTOSTART_TASK_NAME: &str = "ShadowVPN Auto Start";
+const AUTOSTART_TASK_NAME: &str = if cfg!(feature = "service-client") {
+    "ShadowVPN Service UI"
+} else {
+    "ShadowVPN Auto Start"
+};
 
 type Spawner = Box<dyn Fn() -> Result<Arc<Backend>, String> + Send + Sync>;
 
@@ -190,8 +194,10 @@ async fn vpn_connect(
     replace_current: Option<bool>,
     connection_mode: Option<String>,
     auto_reconnect: Option<bool>,
+    network: Option<Value>,
     service: State<'_, Service>,
 ) -> Result<Value, String> {
+    let network = shadowvpn::settings::validate_network(network)?;
     let connection_mode = match connection_mode.as_deref() {
         Some("proxy") => "proxy",
         _ => "tun",
@@ -243,10 +249,42 @@ async fn vpn_connect(
     call(
         &service,
         method,
-        json!({"profileId":profile_id,"dns":dns,"dnsServers":dns_servers,"dnsDoh":dns_doh,"fragmentation":fragmentation.unwrap_or(false),"killSwitch":kill_switch.unwrap_or(false),"autoProfileIds":auto_profile_ids,"routeMode":route_mode,"directDomains":direct_domains,"geoIpUrl":geo_ip_url,"geoSiteUrl":geo_site_url,"connectionMode":connection_mode,"autoReconnect":auto_reconnect.unwrap_or(true)}),
+        json!({"network":network,"profileId":profile_id,"dns":dns,"dnsServers":dns_servers,"dnsDoh":dns_doh,"fragmentation":fragmentation.unwrap_or(false),"killSwitch":kill_switch.unwrap_or(false),"autoProfileIds":auto_profile_ids,"routeMode":route_mode,"directDomains":direct_domains,"geoIpUrl":geo_ip_url,"geoSiteUrl":geo_site_url,"connectionMode":connection_mode,"autoReconnect":auto_reconnect.unwrap_or(true)}),
     )
     .await
 }
+#[tauri::command]
+async fn vpn_route_check(host: String, service: State<'_, Service>) -> Result<Value, String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err("Введите домен или IP".into());
+    }
+    call(&service, "routeCheck", json!({"data": host})).await
+}
+
+#[tauri::command]
+async fn vpn_network_audit(service: State<'_, Service>) -> Result<Value, String> {
+    call(&service, "networkAudit", json!({})).await
+}
+
+#[tauri::command]
+async fn vpn_prepare_geo(
+    route_mode: String,
+    direct_domains: Vec<String>,
+    geo_ip_url: Option<String>,
+    geo_site_url: Option<String>,
+    service: State<'_, Service>,
+) -> Result<Value, String> {
+    if direct_domains.len() > 512
+        || direct_domains.iter().any(|d| d.len() > 255)
+        || !["bypass", "proxy_only"].contains(&route_mode.as_str())
+    {
+        return Err("Проверьте правила маршрутизации".into());
+    }
+    let ip = validate_geodata_url(geo_ip_url, "GeoIP")?;
+    let site = validate_geodata_url(geo_site_url, "GeoSite")?;
+    query(&service,"prepareGeo",json!({"routeMode":route_mode,"directDomains":direct_domains,"geoIpUrl":ip,"geoSiteUrl":site})).await
+}
+
 #[tauri::command]
 async fn vpn_disconnect(service: State<'_, Service>) -> Result<Value, String> {
     call(&service, "disconnect", json!({})).await
@@ -261,7 +299,7 @@ async fn vpn_ping(
         Some("get") => "get",
         _ => "tcp",
     };
-    call(&service, "ping", json!({"pingMethod":ping_method})).await
+    query(&service, "ping", json!({"pingMethod":ping_method})).await
 }
 /// The subscription list (its links are access keys) is kept by the core,
 /// sealed with DPAPI, instead of WebView localStorage.
@@ -314,6 +352,9 @@ async fn vpn_check_update(
     app: tauri::AppHandle,
     updating: State<'_, Updating>,
 ) -> Result<Value, String> {
+    if cfg!(feature = "service-client") {
+        return Err("Обновите клиент и службу Windows вместе вручную".into());
+    }
     let _guard = begin_update(&updating)?;
     let current_version = app.package_info().version.to_string();
     let update = app
@@ -341,6 +382,9 @@ async fn vpn_install_update(
     service: State<'_, Service>,
     updating: State<'_, Updating>,
 ) -> Result<(), String> {
+    if cfg!(feature = "service-client") {
+        return Err("Обновите клиент и службу Windows вместе вручную".into());
+    }
     let _guard = begin_update(&updating)?;
     let backend = service.peek()?;
     let exit_app = app.clone();
@@ -409,7 +453,11 @@ fn vpn_set_autostart(enabled: bool) -> Result<bool, String> {
                     "/TR",
                     &command,
                     "/RL",
-                    "HIGHEST",
+                    if cfg!(feature = "service-client") {
+                        "LIMITED"
+                    } else {
+                        "HIGHEST"
+                    },
                     "/F",
                 ])
                 .output()
@@ -582,7 +630,9 @@ fn main() {
             let connect_menu_item = connect_item.clone();
             let disconnect_menu_item = disconnect_item.clone();
             let spawner: Spawner = Box::new(move || {
-                terminate_stale_cores(&executable);
+                if !cfg!(feature = "service-client") {
+                    terminate_stale_cores(&executable);
+                }
                 let state_handle = handle.clone();
                 let profile_handle = handle.clone();
                 let traffic_handle = handle.clone();
@@ -628,6 +678,9 @@ fn main() {
             vpn_connect,
             vpn_disconnect,
             vpn_ping,
+            vpn_route_check,
+            vpn_network_audit,
+            vpn_prepare_geo,
             vpn_public_ip,
             vpn_diagnose,
             vpn_vault_load,

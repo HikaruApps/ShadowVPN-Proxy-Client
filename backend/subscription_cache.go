@@ -30,8 +30,10 @@ type cachedSubscription struct {
 	Metadata subscriptionMetadata `json:"metadata"`
 }
 
+var cacheRootDir = os.UserCacheDir
+
 var subscriptionCacheDir = func() (string, error) {
-	base, err := os.UserCacheDir()
+	base, err := cacheRootDir()
 	if err != nil {
 		return "", err
 	}

@@ -118,7 +118,7 @@ func TestPingProfilesWithAutoMirrorsBestLatency(t *testing.T) {
 }
 
 func TestAutoNoRUFiltersRussianProfiles(t *testing.T) {
-	profiles := []Profile{{ID: "ru", Name: "🇷🇺 Москва"}, {ID: "fi", Name: "🇫🇮 Finland"}, {ID: "ru2", Name: "RU | Russia"}}
+	profiles := []Profile{{ID: "ru", Name: "🇷🇺 Москва"}, {ID: "fi", Name: "🇫🇮 Finland"}, {ID: "ru2", Name: "RU | Russia"}, {ID: "ru3", Name: "RU-01"}}
 	filtered := withoutRussianProfiles(profiles)
 	if len(filtered) != 1 || filtered[0].ID != "fi" {
 		t.Fatalf("Russian profiles were not filtered: %#v", filtered)
@@ -195,5 +195,48 @@ func TestAutoConfigEnablesLeastPingFallback(t *testing.T) {
 	firstOutbound, _ := outbounds[0].(map[string]any)
 	if firstOutbound["tag"] != "auto-"+second.ID {
 		t.Fatalf("fastest outbound is not first: %#v", firstOutbound["tag"])
+	}
+}
+
+func TestAutoSkipsBrokenFallbackButKeepsUnprobedServer(t *testing.T) {
+	first, _ := parseURI(strings.Replace(sample, "example.com:443", "192.0.2.10:443", 1))
+	second, _ := parseURI(strings.Replace(sample, "example.com:443", "192.0.2.20:443", 1))
+	broken := newProfile("broken", map[string]any{"protocol": "invalid", "settings": map[string]any{"address": "192.0.2.30", "port": 443}})
+	got, endpoints, skipped, err := prepareAutoProfiles(context.Background(), []Profile{broken, second, first}, []PingResult{{ID: first.ID, Available: true, LatencyMS: 42}})
+	if err != nil || len(got) != 2 || got[0].ID != first.ID || got[1].ID != second.ID || len(skipped) != 1 || len(endpoints) != 2 {
+		t.Fatalf("prepared=%d skipped=%v err=%v", len(got), skipped, err)
+	}
+}
+
+// An accepting port alone must never win the initial Auto election.
+func TestAutoRejectsTCPOnlyEndpoint(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			conn.Close()
+		}
+	}()
+	profile, err := parseURI("trojan://test@" + listener.Addr().String() + "?security=tls&sni=localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	results := pingProfilesWithMethodOptions(ctx, []Profile{profile}, "auto", pingOptions{})
+	if len(accepted) == 0 || len(results) != 1 || results[0].Available {
+		t.Fatalf("expected a failed tunnel probe, got %+v", results)
 	}
 }

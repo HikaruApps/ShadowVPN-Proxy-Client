@@ -28,3 +28,11 @@ func interfaceDialer(interfaceName string, timeout time.Duration) (*net.Dialer, 
 	return &net.Dialer{Timeout: timeout}, nil
 }
 func tunnelInterfaceLUID() (uint64, error) { return 0, errors.New("Windows required") }
+
+func activeTunnelID() uint64          { return 0 }
+func verifyTunnelClosed(uint64) error { return nil }
+func (w *worker) auditNetwork() (string, error) {
+	return "", errors.New("Проверка доступна в Windows")
+}
+
+func runServiceMode(string) error { return errors.New("Windows required") }

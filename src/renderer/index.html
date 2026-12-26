@@ -77,7 +77,7 @@
 
     <section class="servers">
       <div class="servers-title-row">
-        <h2 class="servers-heading" id="serversHeading">Все серверы</h2>
+        <h2 class="servers-heading" id="serversHeading">Выбор сервера</h2>
         <div class="server-list-actions">
           <div class="sort-anchor">
             <button class="ping-btn" id="sortBtn" type="button" aria-label="Сортировка серверов" title="Сортировка серверов" aria-expanded="false" aria-controls="sortMenu">
@@ -102,15 +102,11 @@
         </div>
       </div>
       <div class="server-categories" id="serverCategoryTabs" role="tablist" aria-label="Категории серверов">
-        <button class="server-category active" type="button" role="tab" data-server-category="all" aria-controls="serverList" aria-selected="true">Все</button>
-        <button class="server-category" type="button" role="tab" data-server-category="fast" aria-controls="serverList" aria-selected="false">Быстрые</button>
-        <button class="server-category" type="button" role="tab" data-server-category="p2p" aria-controls="serverList" aria-selected="false">P2P</button>
-        <button class="server-category" type="button" role="tab" data-server-category="gemini" aria-controls="serverList" aria-selected="false">Gemini</button>
-        <button class="server-category" type="button" role="tab" data-server-category="warp" aria-controls="serverList" aria-selected="false">WARP</button>
-        <button class="server-category" type="button" role="tab" data-server-category="no-tls" aria-controls="serverList" aria-selected="false">No TLS</button>
+        <button class="server-category active" type="button" role="tab" data-server-category="all" aria-controls="serverList" aria-selected="true">Сервера</button>
+        <button class="server-category" type="button" role="tab" data-server-category="favorites" aria-controls="serverList" aria-selected="false">Избранное</button>
       </div>
-      <p class="demo-note">TUN · Windows</p>
-      <div class="server-list" id="serverList"></div>
+      <p class="selection-note" id="selectionNote" hidden></p>
+      <div class="server-list" id="serverList" role="tabpanel"></div>
     </section>
 
     <main class="connect-stage">
@@ -225,16 +221,16 @@
           <span class="toggle-track" aria-hidden="true"><span></span></span>
         </label>
         <p class="settings-section-title setting-spaced">Сеть</p>
-        <label class="setting-card" for="connectionModeSelect">
+        <div class="setting-card mode-card">
           <span class="setting-copy">
-            <strong>Режим подключения</strong>
-            <small id="connectionModeDescription">Виртуальный адаптер: через VPN идут все программы</small>
+            <strong id="modeTitle">Режим подключения</strong>
+            <small id="connectionModeDescription"></small>
           </span>
-          <span class="select-shell">
-            <select id="connectionModeSelect" aria-label="Режим подключения"></select>
-            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
-          </span>
-        </label>
+          <div class="mode-switch" id="connectionModeSelect" role="radiogroup" aria-labelledby="modeTitle" aria-describedby="connectionModeDescription">
+            <label><input class="sr-only" type="radio" name="connectionMode" value="tun"><span>TUN</span></label>
+            <label><input class="sr-only" type="radio" name="connectionMode" value="proxy"><span>Системный прокси</span></label>
+          </div>
+        </div>
         <label class="setting-card setting-toggle" for="autoReconnectToggle">
           <span class="setting-copy"><strong>Автопереподключение</strong><small>Восстанавливать VPN после сна, смены сети или обрыва связи</small></span>
           <input class="sr-only" id="autoReconnectToggle" type="checkbox" />
@@ -262,7 +258,28 @@
           <input id="customDnsInput" type="text" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Например: 1.1.1.1, 2606:4700:4700::1111" aria-describedby="customDnsError" />
           <p id="customDnsError" class="setting-error" role="alert"></p>
         </div>
+        <div class="custom-dns" id="customDohFields" hidden>
+          <label for="customDoh">Адрес DoH</label>
+          <input id="customDoh" type="url" maxlength="2048" placeholder="https://dns.example/dns-query" autocomplete="off" spellcheck="false">
+        </div>
+        <details class="network-panel">
+          <summary>Дополнительные настройки сети</summary>
+          <label for="backupDoh">Резервный DoH</label>
+          <input id="backupDoh" type="url" maxlength="2048" placeholder="Не задан" autocomplete="off" spellcheck="false">
+          <label for="directDns">DNS для прямых соединений</label>
+          <input id="directDns" type="text" maxlength="45" placeholder="IP локального DNS" autocomplete="off" spellcheck="false">
+          <small>Необязательно. При выборе маршрутов только по доменам запросы для прямых соединений пойдут на этот IP вне VPN. Оставьте поле пустым для общего DNS.</small>
+          <label><input id="preferIPv6" type="checkbox"> Предпочитать IPv6 для адреса VPN-сервера</label>
+          <label><input id="debugNetwork" type="checkbox"> Подробный журнал Xray</label>
+          <small>Изменения вступят в силу при следующем подключении. Программы с собственным DNS могут игнорировать настройки клиента.</small>
+        </details>
+        <p class="setting-error" id="networkError" role="alert"></p>
         <p class="settings-section-title setting-spaced">Маршрутизация</p>
+        <label class="setting-card setting-toggle" for="bypassLan">
+          <span class="setting-copy"><strong>Локальная сеть напрямую</strong><small>Домашние устройства и принтеры. Несовместимо с Kill Switch.</small></span>
+          <input class="sr-only" id="bypassLan" type="checkbox">
+          <span class="toggle-track" aria-hidden="true"><span></span></span>
+        </label>
         <label class="setting-card" for="routingModeSelect">
           <span class="setting-copy">
             <strong>Режим маршрутизации</strong>
@@ -276,7 +293,7 @@
         <div class="routing-domains" id="routingDomainsFields" hidden>
           <label for="routingDomainsInput">Правила маршрутизации</label>
           <textarea id="routingDomainsInput" maxlength="12000" rows="5" autocomplete="off" spellcheck="false" placeholder="example.com&#10;geosite:youtube&#10;app:steam.exe"></textarea>
-          <small>По одному правилу на строку: домен, full:, keyword:, regexp:, geosite:, geoip: или программа app:steam.exe. Кириллические домены (.рф) переводятся в punycode автоматически.</small>
+          <small>По одному правилу на строку. Поддерживаются домены, IP, CIDR, full:, keyword:, regexp:, geosite:, geoip: или программа app:steam.exe. Кириллические домены (.рф) переводятся в punycode автоматически.</small>
         </div>
         <div class="routing-geodata" id="routingGeoDataFields" hidden>
           <div class="routing-geodata-heading">
@@ -293,8 +310,24 @@
               <input id="geoSiteURLInput" type="url" maxlength="2048" autocomplete="off" spellcheck="false" placeholder="https://example.com/geosite.dat" aria-describedby="geoDataError" />
             </label>
           </div>
+          <button type="button" class="setting-action" id="prepareGeo">Подготовить базы в фоне</button>
+          <small id="geoStatus" role="status"></small>
           <p id="geoDataError" class="setting-error" role="alert"></p>
         </div>
+        <details class="network-panel">
+          <summary>Проверка маршрута и DNS</summary>
+          <small>Используются правила текущего подключения. Сначала DNS и исключения локальной сети, затем программы, домены, IP и основной маршрут.</small>
+          <label for="routeHost">Адрес назначения</label>
+          <div class="network-row">
+            <input id="routeHost" type="text" maxlength="253" placeholder="example.com или IP" spellcheck="false" autocomplete="off">
+            <button type="button" class="setting-action" id="checkRoute">Проверить</button>
+          </div>
+          <output id="routeResult" aria-live="polite"></output>
+          <small>Проверка решения Xray для TCP 443 без привязки к программе. При проверке домена возможен DNS-запрос.</small>
+          <button type="button" class="setting-action" id="auditNetwork">Проверить сеть Windows</button>
+          <output id="auditResult" aria-live="polite"></output>
+          <small>Локальная проверка настроек адаптера или прокси. Она не выявляет все возможные утечки.</small>
+        </details>
         <label class="setting-card" for="pingMethodSelect">
           <span class="setting-copy">
             <strong>Проверка задержки</strong>
@@ -316,7 +349,7 @@
         <label class="setting-card setting-toggle" for="killSwitchToggle">
           <span class="setting-copy">
             <strong>Kill Switch</strong>
-            <small>Блокирует прямой интернет при обрыве VPN</small>
+            <small>Блокирует прямой доступ при обрыве. Требует TUN и весь трафик через VPN.</small>
           </span>
           <input class="sr-only" id="killSwitchToggle" type="checkbox" />
           <span class="toggle-track" aria-hidden="true"><span></span></span>

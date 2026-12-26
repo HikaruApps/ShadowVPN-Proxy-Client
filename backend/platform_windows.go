@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,8 +55,7 @@ func physicalOutboundInterface() (string, error) {
 	}
 	bestMetric := ^uint32(0)
 	bestName := ""
-	bestWiFiMetric := ^uint32(0)
-	bestWiFiName := ""
+
 	for i := range routes {
 		route := &routes[i]
 		if route.DestinationPrefix.PrefixLength != 0 {
@@ -69,24 +69,14 @@ func physicalOutboundInterface() (string, error) {
 		if name == "" || strings.HasPrefix(strings.ToLower(name), "shadowvpn") || ifRow.Type == windows.IF_TYPE_SOFTWARE_LOOPBACK || ifRow.Type == windows.IF_TYPE_TUNNEL {
 			continue
 		}
-		ipInterface, err := route.InterfaceLUID.IPInterface(windows.AF_INET)
+		ipInterface, err := route.InterfaceLUID.IPInterface(route.DestinationPrefix.RawPrefix.Family)
 		if err != nil {
-			ipInterface, err = route.InterfaceLUID.IPInterface(windows.AF_INET6)
-			if err != nil {
-				continue
-			}
+			continue
 		}
 		metric := route.Metric + ipInterface.Metric
-		if ifRow.Type == windows.IF_TYPE_IEEE80211 {
-			if metric < bestWiFiMetric {
-				bestWiFiMetric, bestWiFiName = metric, name
-			}
-		} else if metric < bestMetric {
+		if metric < bestMetric {
 			bestMetric, bestName = metric, name
 		}
-	}
-	if bestWiFiName != "" {
-		return bestWiFiName, nil
 	}
 	if bestName == "" {
 		return "", errors.New("physical default route not found")
@@ -236,4 +226,119 @@ func cleanupStaleNetworkState(logf func(string, ...any)) error {
 		)
 	}
 	return result
+}
+
+func activeTunnelID() uint64 {
+	adapter, err := wintun.OpenAdapter(tunnelAdapterName)
+	if err != nil {
+		return 0
+	}
+	defer adapter.Close()
+	return adapter.LUID()
+}
+
+func tunnelRoutes(id uint64) (bool, bool, error) {
+	rows, err := winipcfg.GetIPForwardTable2(windows.AF_UNSPEC)
+	if err != nil {
+		return false, false, err
+	}
+	var v4, v6 bool
+	for _, row := range rows {
+		if uint64(row.InterfaceLUID) != id || row.DestinationPrefix.PrefixLength != 0 {
+			continue
+		}
+		switch row.DestinationPrefix.RawPrefix.Family {
+		case windows.AF_INET:
+			v4 = true
+		case windows.AF_INET6:
+			v6 = true
+		}
+	}
+	return v4, v6, nil
+}
+
+func verifyTunnelClosed(id uint64) error {
+	for i := 0; i < 6; i++ {
+		v4, v6, err := tunnelRoutes(id)
+		if err != nil {
+			return err
+		}
+		if !v4 && !v6 {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return errors.New("На отключённом интерфейсе ShadowVPN остались маршруты")
+}
+
+// Query the OS route decision without opening a socket or sending packets.
+// A default route can exist but lose to a competing VPN or a lower metric.
+var getBestInterfaceEx = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetBestInterfaceEx")
+
+func checkBestRoute(id uint64, addr netip.Addr) error {
+	var dest winipcfg.RawSockaddrInet
+	if err := dest.SetAddr(addr); err != nil {
+		return err
+	}
+	var index uint32
+	code, _, _ := getBestInterfaceEx.Call(uintptr(unsafe.Pointer(&dest)), uintptr(unsafe.Pointer(&index)))
+	if code != 0 {
+		return errors.New("Не удалось проверить приоритет маршрутов Windows")
+	}
+	row, err := winipcfg.LUID(id).Interface()
+	if err != nil || row.InterfaceIndex != index {
+		return errors.New("Windows направляет трафик к " + addr.String() + " мимо ShadowVPN. Проверьте другие VPN и маршруты")
+	}
+	return nil
+}
+
+func (w *worker) auditNetwork() (string, error) {
+	if w.instance == nil || w.lastConnect == nil {
+		return "", errors.New("Подключитесь для проверки")
+	}
+	r := w.lastConnect
+	if r.ConnectionMode == "proxy" {
+		current, err := currentProxySettings()
+		if err != nil || current != appProxy(localHTTPPort, localSocksPort, r.Network.LAN) {
+			return "", errors.New("Системный прокси изменён вне ShadowVPN")
+		}
+		return "Прокси Windows настроен. Приложения могут выполнять собственные DNS-запросы.", nil
+	}
+	id := activeTunnelID()
+	if id == 0 {
+		return "", errors.New("Не найден интерфейс ShadowVPN")
+	}
+	v4, v6, err := tunnelRoutes(id)
+	if err != nil || !v4 || !v6 {
+		return "", errors.New("Проверьте маршруты IPv4 и IPv6 на интерфейсе ShadowVPN")
+	}
+	for _, address := range []string{"1.1.1.1", "2606:4700:4700::1111"} {
+		if err := checkBestRoute(id, netip.MustParseAddr(address)); err != nil {
+			return "", err
+		}
+	}
+	actual, err := winipcfg.LUID(id).DNS()
+	if err != nil || len(actual) == 0 {
+		return "", errors.New("Не удалось проверить DNS адаптера")
+	}
+	_, preset, err := selectedDNSWithDoH(r.DNS, r.DNSServers, r.DNSDoH)
+	if err != nil {
+		return "", err
+	}
+	for _, addr := range actual {
+		if err := checkBestRoute(id, addr); err != nil {
+			return "", err
+		}
+		ok := false
+		for _, expected := range preset.Servers {
+			if addr.String() == expected {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return "", errors.New("DNS адаптера отличается от выбранного. Возможна утечка DNS")
+		}
+	}
+	return "Windows выбрала TUN для тестовых адресов IPv4 и IPv6 и DNS адаптера. Настройки DNS совпадают.", nil
 }

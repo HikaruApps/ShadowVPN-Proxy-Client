@@ -7,10 +7,33 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 )
 
 var lookupEndpointIPs = func(ctx context.Context, host string) ([]net.IPAddr, error) {
 	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+type endpointCacheKey struct{}
+type endpointLookups struct {
+	hosts      sync.Map
+	preferIPv6 bool
+}
+
+// Windows already maintains the resolver TTL cache. Coalesce identical
+// names within a single connection attempt, never across network changes.
+func resolveHost(ctx context.Context, host string) ([]net.IPAddr, error) {
+	cache, _ := ctx.Value(endpointCacheKey{}).(*endpointLookups)
+	if cache == nil {
+		return lookupEndpointIPs(ctx, host)
+	}
+	key := strings.ToLower(host)
+	lookup, _ := cache.hosts.LoadOrStore(key, sync.OnceValues(func() ([]net.IPAddr, error) { return lookupEndpointIPs(ctx, host) }))
+	ips, err := lookup.(func() ([]net.IPAddr, error))()
+	if err != nil {
+		cache.hosts.Delete(key)
+	}
+	return ips, err
 }
 
 type endpointBootstrap struct {
@@ -38,11 +61,19 @@ func resolveProfileEndpoint(ctx context.Context, profile Profile) (Profile, endp
 		return resolved, info, err
 	}
 
-	addresses, err := lookupEndpointIPs(ctx, host)
+	addresses, err := resolveHost(ctx, host)
 	if err != nil {
 		return Profile{}, info, fmt.Errorf("не удалось разрешить домен VPN-сервера: %w", err)
 	}
 	info.Candidates = uniqueEndpointIPs(addresses)
+	if cache, ok := ctx.Value(endpointCacheKey{}).(*endpointLookups); ok && cache.preferIPv6 {
+		for i, ip := range info.Candidates {
+			if strings.Contains(ip, ":") {
+				info.Candidates = append(info.Candidates[i:], info.Candidates[:i]...)
+				break
+			}
+		}
+	}
 	if len(info.Candidates) == 0 {
 		return Profile{}, info, errors.New("DNS не вернул IP-адрес VPN-сервера")
 	}

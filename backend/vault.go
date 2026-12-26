@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -30,21 +31,56 @@ func loadVault() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sealed, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+	data, err := os.ReadFile(path)
+	var plain string
+	if err == nil {
+		plain, err = decodeVault(data)
+		if err == nil {
+			return plain, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
+	backup, readErr := os.ReadFile(path + ".bak")
+	if readErr != nil {
+		if errors.Is(err, os.ErrNotExist) && errors.Is(readErr, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", errors.Join(err, readErr)
+	}
+	plain, err = decodeVault(backup)
 	if err != nil {
 		return "", err
 	}
-	plain, err := unprotectCacheData(sealed)
-	if err != nil {
-		return "", err
-	}
-	if !utf8.Valid(plain) || len(plain) > vaultLimit {
+	return plain, atomicSave(path, backup)
+}
+
+func decodeVault(data []byte) (string, error) {
+	plain, err := unprotectCacheData(data)
+	var values map[string]json.RawMessage
+	if err != nil || !utf8.Valid(plain) || len(plain) > vaultLimit || json.Unmarshal(plain, &values) != nil || values == nil {
 		return "", errors.New("settings vault is corrupted")
 	}
 	return string(plain), nil
+}
+
+func atomicSave(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".shadow-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func saveVault(data string) error {
@@ -58,27 +94,26 @@ func saveVault(data string) error {
 		return err
 	}
 	if data == "" {
-		if err = os.Remove(path); errors.Is(err, os.ErrNotExist) {
-			return nil
+		for _, file := range []string{path + ".bak", path} {
+			if err = os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
-		return err
+		return nil
 	}
 	sealed, err := protectCacheData([]byte(data))
 	if err != nil {
 		return err
 	}
-	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if _, err = decodeVault(sealed); err != nil {
 		return err
 	}
-	temporary := path + ".tmp"
-	if err = os.WriteFile(temporary, sealed, 0o600); err != nil {
+	// Mirror the latest state so deleting a subscription also removes it
+	// from the recovery copy.
+	if err = atomicSave(path, sealed); err != nil {
 		return err
 	}
-	if err = os.Rename(temporary, path); err != nil {
-		_ = os.Remove(temporary)
-		return err
-	}
-	return nil
+	return atomicSave(path+".bak", sealed)
 }
 
 func (w *worker) handleVault(r request) {

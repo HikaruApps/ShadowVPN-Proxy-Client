@@ -146,6 +146,8 @@ impl Backend {
         on_exit: impl Fn() + Send + Sync + 'static,
     ) -> Result<Arc<Self>, String> {
         let mut command = Command::new(executable);
+        #[cfg(all(windows, feature = "service-client"))]
+        command.arg("--service-client");
         command
             .current_dir(executable.parent().ok_or("Не найдена папка ядра")?)
             .stdin(Stdio::piped())
@@ -301,11 +303,26 @@ impl Backend {
             return Err(e);
         }
         // The first connection may also bootstrap and validate custom GeoData.
-        let timeout = if method == "connect" { 180 } else { 60 };
+        let timeout = match method {
+            "switch" => 360, // includes a possible rollback
+            "connect" => 180,
+            _ => 60,
+        };
         match rx.recv_timeout(Duration::from_secs(timeout)) {
             Ok(reply) => reply,
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
+                if matches!(
+                    method,
+                    "ping"
+                        | "prepareGeo"
+                        | "publicIp"
+                        | "deviceInfo"
+                        | "routeCheck"
+                        | "networkAudit"
+                ) {
+                    return Err("Время ожидания проверки истекло".into());
+                }
                 self.stdin.lock().unwrap().take();
                 let finished = self.finished.clone();
                 let child = self.child.clone();

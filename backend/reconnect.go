@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"net"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/xtls/xray-core/core"
@@ -19,6 +22,34 @@ const (
 	reconnectGiveUpTurn = 10
 )
 
+// Only track usable addresses on the selected uplink. Ignore route ordering,
+// loopback and link-local addresses. A reconnect drops Xray's old DNS cache.
+func uplinkFingerprint() string {
+	name, err := physicalOutboundInterface()
+	if err != nil {
+		return ""
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return ""
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return ""
+	}
+	var ips []string
+	for _, addr := range addrs {
+		if n, ok := addr.(*net.IPNet); ok && n.IP.IsGlobalUnicast() {
+			ips = append(ips, n.String())
+		}
+	}
+	if len(ips) == 0 {
+		return ""
+	}
+	sort.Strings(ips)
+	return name + "|" + strings.Join(ips, ",")
+}
+
 func (w *worker) startHealthMonitor(parent context.Context, instance *core.Instance) {
 	w.stopHealthMonitor()
 	ctx, cancel := context.WithCancel(parent)
@@ -32,6 +63,7 @@ func (w *worker) startHealthMonitor(parent context.Context, instance *core.Insta
 		// Windows sleeps, so only the wall clock shows the gap.
 		last := time.Now().Round(0)
 		failures := 0
+		uplink := uplinkFingerprint()
 		for {
 			select {
 			case <-ctx.Done():
@@ -40,6 +72,16 @@ func (w *worker) startHealthMonitor(parent context.Context, instance *core.Insta
 				now = now.Round(0)
 				slept := now.Sub(last) > 3*healthInterval
 				last = now
+				if current := uplinkFingerprint(); current != "" {
+					if uplink != "" && uplink != current {
+						select {
+						case w.internal <- request{Method: "reconnect", Reason: "network changed"}:
+						case <-ctx.Done():
+						}
+						return
+					}
+					uplink = current
+				}
 				probeCtx, done := context.WithTimeout(ctx, healthProbeTimeout)
 				err := probeThroughInstance(probeCtx, instance, healthProbeTimeout)
 				done()
@@ -119,7 +161,10 @@ func (w *worker) reconnect(ctx context.Context, reason string) {
 		w.setState("disconnected")
 		return
 	}
-	delay := 5 * time.Second << min(w.reconnectAttempt-1, 4)
+	w.scheduleRetry(ctx)
+}
+func (w *worker) scheduleRetry(ctx context.Context) {
+	delay := 5 * time.Second << min(max(w.reconnectAttempt-1, 0), 4)
 	if delay > reconnectMaxDelay {
 		delay = reconnectMaxDelay
 	}

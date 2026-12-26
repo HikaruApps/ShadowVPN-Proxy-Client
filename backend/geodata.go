@@ -135,11 +135,17 @@ func downloadGeoDataAsset(ctx context.Context, client *http.Client, asset geoDat
 }
 
 func prepareGeoData(ctx context.Context, routing *routingOptions) error {
+	select {
+	case geoGate <- struct{}{}:
+		defer func() { <-geoGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	assets := geoDataAssets(*routing)
 	if len(assets) == 0 {
 		return nil
 	}
-	cacheRoot, err := os.UserCacheDir()
+	cacheRoot, err := cacheRootDir()
 	if err != nil {
 		return errors.New("не удалось открыть системный каталог кэша")
 	}
@@ -147,14 +153,13 @@ func prepareGeoData(ctx context.Context, routing *routingOptions) error {
 	cacheKey := hex.EncodeToString(sum[:12])
 	parent := filepath.Join(cacheRoot, "ShadowVPN", "geodata")
 	assetDir := filepath.Join(parent, cacheKey)
-	validCache := true
+	var missing []geoDataAsset
 	for _, asset := range assets {
 		if err := validateGeoDataFile(filepath.Join(assetDir, asset.Filename), asset.Filename); err != nil {
-			validCache = false
-			break
+			missing = append(missing, asset)
 		}
 	}
-	if validCache {
+	if len(missing) == 0 {
 		routing.AssetDir = assetDir
 		return nil
 	}
@@ -176,17 +181,55 @@ func prepareGeoData(ctx context.Context, routing *routingOptions) error {
 			return err
 		},
 	}
-	for _, asset := range assets {
-		if err := downloadGeoDataAsset(ctx, client, asset, staging); err != nil {
-			return err
+	done := make(chan error, len(missing))
+	for _, asset := range missing {
+		go func() {
+			done <- downloadGeoDataAsset(ctx, client, asset, staging)
+		}()
+	}
+	var failures error
+	for range missing {
+		failures = errors.Join(failures, <-done)
+	}
+	if failures != nil {
+		return failures
+	}
+	if err = os.MkdirAll(assetDir, 0700); err != nil {
+		return err
+	}
+	for _, asset := range missing {
+		from := filepath.Join(staging, asset.Filename)
+		if err := os.Rename(from, filepath.Join(assetDir, asset.Filename)); err != nil {
+			return errors.New("Не удалось активировать GeoData")
 		}
 	}
-	if err := os.RemoveAll(assetDir); err != nil {
-		return errors.New("не удалось заменить устаревший кэш GeoData")
-	}
-	if err := os.Rename(staging, assetDir); err != nil {
-		return errors.New("не удалось активировать GeoData")
-	}
 	routing.AssetDir = assetDir
+	return nil
+}
+
+// The IPC loop accepts new requests during preparation. Serialize the cache
+// commit with connection setup, which can reuse the same validated assets.
+var geoGate = make(chan struct{}, 1)
+
+func (w *worker) prefetchGeo(ctx context.Context, r request) error {
+	if w.state != "disconnected" {
+		return errors.New("Подготовка доступна до подключения")
+	}
+	rules, err := newRoutingOptions(r.RouteMode, r.DirectDomains, r.GeoIPURL, r.GeoSiteURL)
+	if err != nil {
+		return err
+	}
+	if !rules.NeedsGeoIP && !rules.NeedsGeoSite {
+		return errors.New("Добавьте правило GeoIP или GeoSite")
+	}
+	go func() {
+		download, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		if err := prepareGeoData(download, &rules); err != nil {
+			w.send(map[string]any{"id": r.ID, "ok": false, "error": "Не удалось подготовить базы GeoData"})
+			return
+		}
+		w.send(map[string]any{"id": r.ID, "ok": true, "result": true})
+	}()
 	return nil
 }

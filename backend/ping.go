@@ -3,14 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +24,7 @@ type PingResult struct {
 }
 
 type pingOptions struct {
+	Fragmentation     bool
 	OutboundInterface string
 	AllowEndpoint     func(proxyEndpoint) error
 }
@@ -137,23 +135,36 @@ func httpPingProfileWithOptions(ctx context.Context, profile Profile, method str
 	if err != nil {
 		return 0, "", err
 	}
+	// A dual-stack DNS response does not imply both families are reachable.
+	// Try one alternate family within the same overall Auto deadline.
+	if method == "auto" {
+		for _, address := range bootstrap.Candidates[1:] {
+			if (net.ParseIP(address).To4() == nil) == (net.ParseIP(resolved.Address).To4() == nil) {
+				continue
+			}
+			first, cancel := context.WithTimeout(ctx, 4*time.Second)
+			ms, ip, probeErr := httpPingResolved(first, resolved, method, options)
+			cancel()
+			if probeErr == nil || ctx.Err() != nil {
+				return ms, ip, probeErr
+			}
+			resolved, err = profileWithEndpoint(profile, address, bootstrap.OriginalAddress)
+			if err != nil {
+				return 0, "", err
+			}
+			break
+		}
+	}
+	return httpPingResolved(ctx, resolved, method, options)
+}
+
+func httpPingResolved(ctx context.Context, resolved Profile, method string, options pingOptions) (int64, string, error) {
 	if options.AllowEndpoint != nil {
-		if err = options.AllowEndpoint(proxyEndpoint{Address: resolved.Address, Port: resolved.Port}); err != nil {
+		if err := options.AllowEndpoint(proxyEndpoint{Address: resolved.Address, Port: resolved.Port}); err != nil {
 			return 0, "", err
 		}
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, "", err
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-	tokenBytes := make([]byte, 16)
-	if _, err = rand.Read(tokenBytes); err != nil {
-		return 0, "", err
-	}
-	probePassword := hex.EncodeToString(tokenBytes)
-	outbound, err := configuredOutbound(resolved, "probe", false)
+	outbound, err := configuredOutbound(resolved, "probe", options.Fragmentation)
 	if err != nil {
 		return 0, "", err
 	}
@@ -163,14 +174,7 @@ func httpPingProfileWithOptions(ctx context.Context, profile Profile, method str
 		sockopt["interface"] = options.OutboundInterface
 	}
 	config, err := json.Marshal(map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"inbounds": []any{map[string]any{
-			"tag": "probe-in", "listen": "127.0.0.1", "port": port, "protocol": "http",
-			"settings": map[string]any{
-				"timeout":  8,
-				"accounts": []any{map[string]any{"user": "shadowvpn", "pass": probePassword}},
-			},
-		}},
+		"log":       map[string]any{"loglevel": "none"},
 		"outbounds": []any{outbound},
 	})
 	if err != nil {
@@ -188,18 +192,19 @@ func httpPingProfileWithOptions(ctx context.Context, profile Profile, method str
 	if err = instance.Start(); err != nil {
 		return 0, "", err
 	}
-	proxyURL := &url.URL{
-		Scheme: "http",
-		Host:   net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-		User:   url.UserPassword("shadowvpn", probePassword),
-	}
+	// Dial through this candidate directly. There is no temporary listening
+	// port to race with another worker or a local application.
 	transport := &http.Transport{
-		Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true,
-		DialContext:         (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
+		DialContext: instanceDial(instance), DisableKeepAlives: true,
 		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 7 * time.Second,
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 9 * time.Second}
+	auto := method == "auto"
+	if auto {
+		method = "get"
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	request, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), "https://www.gstatic.com/generate_204", nil)
 	if err != nil {
 		return 0, "", err
@@ -214,14 +219,14 @@ func httpPingProfileWithOptions(ctx context.Context, profile Profile, method str
 	if method == "get" {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 500 {
+	if (auto && response.StatusCode != http.StatusNoContent) || response.StatusCode < 200 || response.StatusCode >= 500 {
 		return 0, "", fmt.Errorf("probe returned HTTP %d", response.StatusCode)
 	}
 	latency := time.Since(started).Milliseconds()
 	if latency < 1 {
 		latency = 1
 	}
-	return latency, bootstrap.SelectedAddress, nil
+	return latency, resolved.Address, nil
 }
 
 func pingProfilesWithMethod(parent context.Context, profiles []Profile, method string) []PingResult {
@@ -229,7 +234,13 @@ func pingProfilesWithMethod(parent context.Context, profiles []Profile, method s
 }
 
 func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, method string, options pingOptions) []PingResult {
-	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
+	timeout := 45 * time.Second
+	if method == "auto" {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	var firstSuccess sync.Once
+	var grace *time.Timer
 	defer cancel()
 	results := make([]PingResult, len(profiles))
 	jobs := make(chan int)
@@ -247,19 +258,18 @@ func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, m
 			defer group.Done()
 			for index := range jobs {
 				profile := profiles[index]
-				probeMethod := method
-				if probeMethod == "auto" {
-					if profile.Protocol == "hysteria" {
-						probeMethod = "head"
-					} else {
-						probeMethod = "tcp"
-					}
-				}
 				var latency int64
 				var resolvedAddress string
 				var err error
-				if probeMethod == "head" || probeMethod == "get" {
-					latency, resolvedAddress, err = httpPingProfileWithOptions(ctx, profile, probeMethod, options)
+				if ctx.Err() != nil {
+					err = ctx.Err()
+				} else if method == "head" || method == "get" || method == "auto" {
+					latency, resolvedAddress, err = httpPingProfileWithOptions(ctx, profile, method, options)
+					// Compare actual tunnel latency without waiting for every dead
+					// endpoint. Xray keeps observing the rest after startup.
+					if method == "auto" && err == nil {
+						firstSuccess.Do(func() { grace = time.AfterFunc(1500*time.Millisecond, cancel) })
+					}
 				} else {
 					if options.OutboundInterface != "" {
 						var resolved Profile
@@ -284,5 +294,34 @@ func pingProfilesWithMethodOptions(parent context.Context, profiles []Profile, m
 	}
 	close(jobs)
 	group.Wait()
+	if grace != nil {
+		grace.Stop()
+	}
 	return results
+}
+
+// Only the worker loop manipulates cancellation. Drain the probe goroutines
+// before closing a WFP guard or replacing the subscription.
+func (w *worker) stopPing() {
+	if w.pingCancel != nil {
+		w.pingCancel()
+		<-w.pingDone
+		w.pingCancel = nil
+	}
+}
+func (w *worker) startPing(parent context.Context, id int, method string, options pingOptions) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	w.pingDone, w.pingCancel = done, cancel
+	profiles := w.profiles
+	go func() {
+		defer close(done)
+		defer cancel()
+		results := pingProfilesWithAutoMethodOptions(ctx, profiles, method, options)
+		if ctx.Err() != nil {
+			w.send(map[string]any{"id": id, "ok": false, "error": "Проверка отменена"})
+			return
+		}
+		w.send(map[string]any{"id": id, "ok": true, "result": results})
+	}()
 }

@@ -6,7 +6,7 @@ const window = {};
 vm.runInNewContext(fs.readFileSync('src/renderer/server-display.js', 'utf8'), { window, Intl });
 vm.runInNewContext(fs.readFileSync('src/renderer/traffic-display.js', 'utf8'), { window, Number, Math });
 
-const { regionalFlagCode, serverFlagAndName, sortServerProfiles, serverCategoriesForProfile, filterServerProfiles } = window.shadowVpnDisplay;
+const { regionalFlagCode, serverFlagAndName, sortServerProfiles, readFavorites, toggleFavorite, filterServerProfiles } = window.shadowVpnDisplay;
 const { normalizeTraffic, formatBytes, formatSpeed } = window.shadowVpnTraffic;
 assert.deepEqual(
   JSON.parse(JSON.stringify(normalizeTraffic({ uploadBytes: 1024, downloadBytes: -1, uploadBps: '512', downloadBps: Infinity }))),
@@ -37,27 +37,16 @@ const sortedProfiles = sortServerProfiles(unsortedProfiles, new Map([
   ['fast', { available: true, latencyMs: 20 }],
 ]), 'latency');
 assert.deepEqual(sortedProfiles.map(profile => profile.id), ['auto', 'fast', 'slow', 'offline']);
-const categoryProfiles = [
-  { id: 'auto', auto: true, name: 'Авто' },
-  { id: 'hysteria', name: '🇫🇮 Hysteria2 Finland' },
-  { id: 'ws', name: 'Germany | WS' },
-  { id: 'torrent', name: '🏴‍☠️ Torrent Server' },
-  { id: 'gemini', name: '🇺🇸 Gemini Residential WS' },
-  { id: 'warp', name: '🇩🇪 CloudFlare WARP' },
-  { id: 'news', name: 'News Server' },
-  { id: 'no-tls', name: '🇳🇱 Amsterdam No TLS' },
-  { id: 'no-tls-dash', name: 'France No-TLS' },
-  { id: 'tls', name: 'Sweden TLS' },
-];
-assert.deepEqual([...serverCategoriesForProfile(categoryProfiles[0])], ['all']);
-assert.deepEqual([...serverCategoriesForProfile(categoryProfiles[4])], ['all', 'fast', 'gemini']);
-assert.deepEqual(filterServerProfiles(categoryProfiles, 'fast').map(profile => profile.id), ['hysteria', 'ws', 'gemini']);
-assert.equal(serverCategoriesForProfile(categoryProfiles[6]).includes('fast'), false);
-assert.deepEqual(filterServerProfiles(categoryProfiles, 'p2p').map(profile => profile.id), ['torrent']);
-assert.deepEqual(filterServerProfiles(categoryProfiles, 'gemini').map(profile => profile.id), ['gemini']);
-assert.deepEqual(filterServerProfiles(categoryProfiles, 'warp').map(profile => profile.id), ['warp']);
-assert.deepEqual(filterServerProfiles(categoryProfiles, 'no-tls').map(profile => profile.id), ['no-tls', 'no-tls-dash']);
-assert.equal(serverCategoriesForProfile(categoryProfiles[9]).includes('no-tls'), false);
+const hosts = [{id:'first'}, {id:'second'}];
+let stored = 'bad json';
+window.localStorage = { getItem: () => stored, setItem: (_, value) => { stored = value; } };
+const favorites = readFavorites();
+assert.equal(favorites.size, 0);
+toggleFavorite(favorites, 'second');
+assert.deepEqual(filterServerProfiles(hosts, 'all', favorites), hosts);
+assert.deepEqual(filterServerProfiles(hosts, 'favorites', readFavorites()), [hosts[1]]);
+toggleFavorite(favorites, 'second');
+assert.equal(readFavorites().size, 0);
 for (const code of ['de', 'eu', 'fi', 'hk']) {
   assert.equal(fs.existsSync(`src/renderer/assets/flags/${code}.svg`), true, `${code}.svg is missing`);
 }
@@ -71,7 +60,7 @@ const renderer = fs.readFileSync('src/renderer/renderer.js', 'utf8');
 assert.match(styles, /grid-template-columns:\s*clamp\(320px, 45vw, 410px\)/);
 assert.match(styles, /\.server-card\s*\{[^}]*min-height:\s*56px/s);
 assert.match(styles, /\.server-card\.auto-card\s*\{[^}]*height:\s*56px/s);
-assert.match(styles, /\.server-card\.selected\s*\{[^}]*background:\s*#1a1a1a[^}]*border-color:\s*#3d3d3d[^}]*box-shadow:\s*inset 0 1px 0/s);
+assert.match(styles, /\.server-card\.selected\s*\{[^}]*background:\s*#1a1a1a[^}]*border-color:\s*#606060[^}]*box-shadow:\s*inset 0 1px 0/s);
 assert.match(styles, /\.server-categories\s*\{[^}]*min-height:\s*38px[^}]*flex-shrink:\s*0/s);
 assert.match(styles, /\.server-list\s*\{[^}]*flex:\s*1 1 auto/s);
 assert.match(styles, /\.connected-location\s*\{/);
@@ -93,7 +82,8 @@ assert.match(markup, /id="uploadTotal"/);
 assert.match(markup, /src="traffic-display\.js"/);
 assert.match(markup, /id="sortMenu"[^>]*hidden/);
 assert.match(markup, /id="serverCategoryTabs"[^>]*role="tablist"/);
-for (const category of ['all', 'fast', 'p2p', 'gemini', 'warp', 'no-tls']) assert.match(markup, new RegExp(`data-server-category="${category}"`));
+assert.deepEqual([...markup.matchAll(/data-server-category="([^"]+)"/g)].map(match => match[1]), ['all', 'favorites']);
+assert.deepEqual([...markup.matchAll(/name="connectionMode" value="([^"]+)"/g)].map(match => match[1]), ['tun', 'proxy']);
 assert.match(markup, /id="pingBtn"[\s\S]*?class="ping-gauge"/);
 assert.match(markup, /class="ping-gauge-needle"/);
 assert.match(markup, /class="ping-gauge-needle" d="M12 17V11"/);
@@ -133,7 +123,7 @@ assert.equal(settings.readDNS(), 'cloudflare');
 assert.equal(settings.writeDNS('quad9'), 'quad9');
 assert.equal(settings.readDNS(), 'quad9');
 assert.equal(settings.writeDNS('https://attacker.example'), 'cloudflare');
-assert.equal(settings.dnsProviders.length, 5);
+assert.equal(settings.dnsProviders.length, 6);
 assert.equal(settings.writeDNS('subscription-doh'), 'subscription-doh');
 assert.equal(settings.writeCustomDNS('1.1.1.1, 2606:4700:4700::1111'), '1.1.1.1, 2606:4700:4700::1111');
 assert.deepEqual([...settings.parseCustomDNS(settings.readCustomDNS()).servers], ['1.1.1.1', '2606:4700:4700::1111']);

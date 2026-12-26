@@ -35,7 +35,7 @@ func selectedDNSWithDoH(value string, customServers []string, dohURL string) (st
 		}
 		return id, dnsPreset{Name: "Пользовательский DNS", Servers: servers}, nil
 	}
-	if id == "subscription-doh" {
+	if id == "subscription-doh" || id == "custom-doh" {
 		normalized, err := validatedDoHURL(dohURL)
 		if err != nil {
 			return "", dnsPreset{}, err
@@ -54,7 +54,7 @@ func validatedDoHURL(value string) (string, error) {
 		return "", errors.New("Подписка не предоставила корректный DoH-адрес")
 	}
 	parsed, err := url.Parse(value)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" || parsed.ForceQuery || strings.ContainsAny(value, " #") {
 		return "", errors.New("DoH должен использовать корректный HTTPS-адрес")
 	}
 	if parsed.Path == "" || parsed.Path == "/" {
