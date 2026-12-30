@@ -121,19 +121,20 @@
         <div class="status-row">
           <span class="signal-bars" aria-hidden="true"><i></i><i></i><i></i></span>
           <p class="connect-status" id="statusText" aria-live="polite">Нажмите, чтобы подключиться</p>
+          <span class="connection-divider" id="connectionDivider" hidden>·</span>
+          <span class="connection-duration" id="connectionDuration" hidden>
+            <span id="connectionTime">00:00:00</span>
+          </span>
         </div>
         <div class="connected-location" id="connectedLocation" hidden aria-live="polite">
           <span class="connected-location-flag" id="connectedLocationFlag" aria-hidden="true"></span>
           <span class="connected-location-name" id="connectedLocationName"></span>
         </div>
         <div class="connection-details" id="connectionDetails" aria-live="polite">
+          <span id="serverDetail"></span><span class="detail-dot" aria-hidden="true">·</span>
           <span class="privacy-dot" aria-hidden="true"></span>
           <span class="ip-label" id="ipLabel">Ваш IP</span>
           <span class="ip-value" id="ipValue">Определяем…</span>
-          <span class="connection-divider" id="connectionDivider" hidden>·</span>
-          <span class="connection-duration" id="connectionDuration" hidden>
-            Сеанс <span id="connectionTime">00:00:00</span>
-          </span>
         </div>
         <div class="traffic-stats" id="trafficStats" hidden aria-label="Скорость и трафик текущего сеанса">
           <span class="traffic-metric traffic-download" title="Получено за текущий сеанс">
@@ -142,7 +143,7 @@
             </svg>
             <span class="traffic-values">
               <strong id="downloadSpeed">0 Б/с</strong>
-              <small id="downloadTotal">0 Б</small>
+              <small>↓ Загрузка</small>
             </span>
           </span>
           <span class="traffic-separator" aria-hidden="true"></span>
@@ -152,7 +153,7 @@
             </svg>
             <span class="traffic-values">
               <strong id="uploadSpeed">0 Б/с</strong>
-              <small id="uploadTotal">0 Б</small>
+              <small>↑ Отдача</small>
             </span>
           </span>
         </div>

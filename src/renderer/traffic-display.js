@@ -18,19 +18,19 @@
     };
   }
 
-  function formatBytes(value) {
+  function formatBytes(value, speed = false) {
     let amount = safeCounter(value);
     let unit = 0;
     while (amount >= 1024 && unit < BYTE_UNITS.length - 1) {
       amount /= 1024;
       unit += 1;
     }
-    const digits = unit === 0 || amount >= 100 ? 0 : 1;
+    const digits = unit === 0 || amount >= (speed ? 1000 : 100) ? 0 : 1;
     return `${amount.toFixed(digits).replace(".", ",")} ${BYTE_UNITS[unit]}`;
   }
 
   function formatSpeed(value) {
-    return `${formatBytes(value)}/с`;
+    return `${formatBytes(value, true)}/с`;
   }
 
   window.shadowVpnTraffic = Object.freeze({ normalizeTraffic, formatBytes, formatSpeed });

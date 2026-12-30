@@ -61,6 +61,7 @@ const clearLogsBtn = document.getElementById("clearLogsBtn");
 const closeLogsBtn = document.getElementById("closeLogsBtn");
 const connectedLocation = document.getElementById("connectedLocation");
 const connectedLocationFlag = document.getElementById("connectedLocationFlag");
+const serverDetail = document.getElementById("serverDetail");
 const connectedLocationName = document.getElementById("connectedLocationName");
 const connectionDetails = document.getElementById("connectionDetails");
 const ipLabel = document.getElementById("ipLabel");
@@ -70,9 +71,9 @@ const connectionDuration = document.getElementById("connectionDuration");
 const connectionTime = document.getElementById("connectionTime");
 const trafficStats = document.getElementById("trafficStats");
 const downloadSpeed = document.getElementById("downloadSpeed");
-const downloadTotal = document.getElementById("downloadTotal");
+const downloadMetric = downloadSpeed.closest(".traffic-metric");
 const uploadSpeed = document.getElementById("uploadSpeed");
-const uploadTotal = document.getElementById("uploadTotal");
+const uploadMetric = uploadSpeed.closest(".traffic-metric");
 const groupsOverlay = document.getElementById("groupsOverlay");
 const closeGroupsBtn = document.getElementById("closeGroupsBtn");
 const createGroupBtn = document.getElementById("createGroupBtn");
@@ -488,14 +489,17 @@ function reducedMotion() {
   });
 })();
 
-// The block under the button changes height as the IP, location and traffic
-// come and go; the frame follows it smoothly so the button glides instead of jumping.
-(() => {
-  const frame = document.getElementById("connectionCopyFrame");
-  const content = document.getElementById("connectionCopy");
-  if (!frame || !content || typeof ResizeObserver !== "function") return;
-  new ResizeObserver(() => { frame.style.height = `${content.offsetHeight}px`; }).observe(content);
-})();
+function showConnectionError(message) {
+  statusText.textContent = message || "Ошибка подключения";
+  if (currentState === "disconnected") {
+    statusText.dataset.failure = statusText.textContent;
+  }
+}
+
+// Clear the error styling when a new status replaces the message.
+new MutationObserver(() => {
+  if (statusText.dataset.failure !== statusText.textContent) delete statusText.dataset.failure;
+}).observe(statusText, { childList: true });
 
 function flashPowerError() {
   powerBtn.classList.remove("error");
@@ -544,7 +548,7 @@ function isIPv4(value) {
 
 function setIpText(label, value, mode = "") {
   ipLabel.textContent = label;
-  ipValue.textContent = value;
+  ipValue.textContent = value.replaceAll("*", "•");
   connectionDetails.classList.remove("protected", "unavailable");
   if (mode) connectionDetails.classList.add(mode);
 }
@@ -553,6 +557,7 @@ function clearConnectedLocation() {
   connectedLocation.hidden = true;
   connectedLocationFlag.replaceChildren();
   connectedLocationFlag.classList.remove("country-flag");
+  serverDetail.textContent = "";
   connectedLocationName.textContent = "";
 }
 
@@ -575,7 +580,11 @@ function setConnectedLocation(profile) {
   } else {
     connectedLocationFlag.textContent = display.flag;
   }
-  connectedLocationName.textContent = display.name;
+  const [name, ...details] = display.name.split("|").map(part => part.trim()).filter(Boolean);
+  if (details.length && /^(tcp|grpc|ws|xhttp|udp|httpupgrade)$/i.test(details.at(-1))) details.pop();
+  connectedLocationName.textContent = name || display.name;
+  connectedLocation.title = display.name;
+  serverDetail.textContent = details.join(" · ");
   connectedLocation.hidden = false;
 }
 
@@ -606,14 +615,14 @@ function startIpEncryption(label = "Шифрование IP") {
   const renderFrame = () => {
     const hiddenParts = Math.min(4, Math.floor(tick / 3));
     ipValue.textContent = source.map((part, index) => {
-      if (index >= 4 - hiddenParts) return "***";
+      if (index >= 4 - hiddenParts) return "•••";
       return [...part].map((digit, position) => (tick + index + position) % 3 === 0 ? String(Math.floor(Math.random() * 10)) : digit).join("");
     }).join(".");
     tick += 1;
     if (tick > 13) {
       window.clearInterval(encryptionTimer);
       encryptionTimer = null;
-      ipValue.textContent = "***.***.***.***";
+      ipValue.textContent = "•••.•••.•••.•••";
     }
   };
   renderFrame();
@@ -651,9 +660,9 @@ function stopConnectionTimer() {
 
 function resetTrafficDisplay(show = false) {
   downloadSpeed.textContent = "0 Б/с";
-  downloadTotal.textContent = "0 Б";
+  downloadMetric.title = "Получено за сеанс 0 Б";
   uploadSpeed.textContent = "0 Б/с";
-  uploadTotal.textContent = "0 Б";
+  uploadMetric.title = "Отправлено за сеанс 0 Б";
   trafficStats.hidden = !show;
 }
 
@@ -661,9 +670,9 @@ function applyTraffic(sample) {
   if (currentState !== "connected") return;
   const traffic = normalizeTraffic(sample);
   downloadSpeed.textContent = formatSpeed(traffic.downloadBps);
-  downloadTotal.textContent = formatBytes(traffic.downloadBytes);
+  downloadMetric.title = "Получено за сеанс " + formatBytes(traffic.downloadBytes);
   uploadSpeed.textContent = formatSpeed(traffic.uploadBps);
-  uploadTotal.textContent = formatBytes(traffic.uploadBytes);
+  uploadMetric.title = "Отправлено за сеанс " + formatBytes(traffic.uploadBytes);
   trafficStats.hidden = false;
 }
 
@@ -723,7 +732,7 @@ function applyState(state) {
     startIpEncryption(state === "reconnecting" ? "Переподключение" : undefined);
   } else if (state === "connected") {
     stopIpEncryption();
-    setIpText("Защищённый IP", "***.***.***.***", "protected");
+    setIpText("Защищённый IP", "•••.•••.•••.•••", "protected");
     if (previousState !== "connected") {
       startConnectionTimer();
       resetTrafficDisplay(true);
@@ -1427,14 +1436,14 @@ async function changeConnection(action = "toggle") {
         ? await window.vpnApi.switchServer(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network)
         : await window.vpnApi.connect(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network);
     if (!reply.ok) {
-      statusText.textContent = reply.error;
+      showConnectionError(reply.error);
       if (!disconnecting) flashPowerError();
     } else if (!disconnecting) {
       setConnectedLocation(reply.result);
       void loadProtectedIp();
     }
     return reply.ok;
-  } catch { statusText.textContent = "Не удалось связаться с ядром"; }
+  } catch { showConnectionError("Не удалось связаться с ядром"); }
   finally {
     requestBusy = false;
     powerBtn.disabled = false;

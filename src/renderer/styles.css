@@ -1383,7 +1383,24 @@ h1, h2, h3, .welcome-brand, .wordmark, .settings-section-title,
 }
 
 /* Status: signal bars and text that fades through on change. */
-.connection-copy-frame { transition: height 380ms var(--motion); }
+/* Keep the button anchored as the session changes state. */
+.connection-copy-frame, .connection-copy { height: 156px; width: min(360px, 100%); }
+.connection-copy { text-align: center; }
+.connection-copy .status-row { max-width: 100%; }
+.connection-copy .connect-status { overflow-wrap: anywhere; max-height: 60px; overflow: auto; }
+#statusText[data-failure] { color: #ffa3a3; }
+.status-row:has([data-failure]) .signal-bars { display: none; }
+.connect-status[data-failure]::before { content: "Ошибка подключения"; display: block; font-weight: 600; margin-bottom: 4px; }
+.connection-copy :is(#connectionDuration, #connectionTime, #ipValue, #downloadSpeed, #uploadSpeed) {
+  font-family: "Onest", var(--heading-font);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+#connectionDuration { flex: 0 0 66px; }
+#ipValue { width: 116px; text-align: left; }
+#serverDetail:empty, #serverDetail:empty + .detail-dot { display: none; }
+
 .status-row { display: flex; align-items: center; justify-content: center; gap: 9px; max-width: 400px; }
 .connect-status { font-size: 15px; font-weight: 550; color: #e6e6e6; letter-spacing: -.01em; }
 .app[data-vpn-state="disconnected"] .connect-status { color: var(--text-muted); font-weight: 450; font-size: 13px; }
@@ -1533,3 +1550,22 @@ h1, h2, h3, .welcome-brand, .wordmark, .settings-section-title,
 #menuBtn.update-ready + .app-menu #settingsMenuItem small { color: var(--brand); }
 .settings-body > .setting-card:nth-child(-n+5) { min-height: 64px; padding-block: 10px; }
 .device-value-wrap code { width: auto; font-size: 12px; }
+
+/* Active session summary */
+.app[data-vpn-state="connected"] {
+  .signal-bars, .privacy-dot, .ip-label, .traffic-separator, .traffic-metric svg { display: none; }
+  .status-row { gap: 5px; color: var(--brand); }
+  .connect-status, .connection-duration, .connection-divider { font-size: 13px; color: inherit; }
+  .connected-location-name { font-size: 20px; font-weight: 600; color: #eee; }
+  .connection-details { gap: 6px; background: none; padding: 0; min-height: 0; height: auto; margin-top: 0; }
+  #serverDetail, .ip-value { color: #aaa; font-size: 13px; }
+  #serverDetail { max-width: 155px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #ipValue { width: 96px; }
+  #serverDetail:empty ~ #ipValue { text-align: center; }
+  .detail-dot { color: #aaa; font-size: 13px; }
+  .traffic-stats { width: 240px; border-top: 1px solid #282828; padding-top: 14px; margin-top: 12px; gap: 0; }
+  .traffic-metric { flex: 0 0 120px; justify-content: center; }
+  .traffic-values { width: 120px; text-align: center; align-items: stretch; gap: 4px; }
+  .traffic-values strong { font-size: 16px; color: #eee; }
+  .traffic-values small { font-size: 12px; color: #999; }
+}
