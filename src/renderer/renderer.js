@@ -329,6 +329,60 @@ function refreshPingRows() {
   }
 }
 
+function selectProfile(profile) {
+  if (requestBusy || !["connected","disconnected"].includes(currentState)) return;
+  const switching = currentState === "connected" && selectedGroupId !== profile.id;
+  if (currentState === "connected" && !switching) return;
+  const previous = selectedGroupId;
+  selectedGroupId = profile.id;
+  serverList.querySelectorAll(".server-card").forEach(row => {
+    const selected = row.dataset.groupId === profile.id;
+    row.classList.toggle("selected", selected);
+    row.querySelector(".server-select").setAttribute("aria-pressed", String(selected));
+  });
+  updateSelectionNote();
+  syncTrayLocations();
+  if (switching) void changeConnection("switch").then(success => {
+    if (!success && selectedGroupId === profile.id) {
+      selectedGroupId = previous;
+      syncTrayLocations();
+      renderServerList();
+    }
+  });
+}
+
+// Native Windows menus cannot reliably display regional emoji pairs.
+async function trayFlag(code) {
+  if (!code) return [];
+  try {
+    const image = new Image();
+    image.src = `assets/flags/${code}.svg`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 16;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0, 16, 16);
+    return Array.from(ctx.getImageData(0, 0, 16, 16).data);
+  } catch { return []; }
+}
+
+let trayRevision = 0;
+let activeTrayLocation = null;
+async function syncTrayLocations() {
+  const revision = ++trayRevision;
+  const selected = serverProfiles.find(p => p.id === selectedGroupId);
+  const display = activeTrayLocation || (selected && serverFlagAndName(selected.name));
+  const title = display?.name.split("|")[0].trim() || (selected ? "Локации" : "Нет локаций");
+  const entries = serverProfiles.map(profile => {
+    const { name, flagCode } = serverFlagAndName(profile.name);
+    const suffix = flagCode ? "  |  " + flagCode.toUpperCase() : "";
+    return [profile.id, (profile === selected ? "✓  " : "　 ") + name + suffix];
+  });
+  const flag = await trayFlag(display?.flagCode);
+  if (revision !== trayRevision) return;
+  await window.vpnApi.setTrayLocations(entries, title, flag);
+}
+
 function renderServerList() {
   const reveal = revealNextRender && !reducedMotion();
   revealNextRender = false;
@@ -396,25 +450,7 @@ function renderServerList() {
     select.append(icon, text, ping);
     card.append(select);
     if (!profile.auto) card.append(favoriteButton(profile, display.name));
-    select.addEventListener("click", () => {
-      if (requestBusy || !["connected","disconnected"].includes(currentState)) return;
-      const switching = currentState === "connected" && selectedGroupId !== profile.id;
-      if (currentState === "connected" && !switching) return;
-      const previous = selectedGroupId;
-      selectedGroupId = profile.id;
-      serverList.querySelectorAll(".server-card").forEach(row => {
-        const selected = row.dataset.groupId === profile.id;
-        row.classList.toggle("selected", selected);
-        row.querySelector(".server-select").setAttribute("aria-pressed", String(selected));
-      });
-      updateSelectionNote();
-      if (switching) void changeConnection("switch").then(success => {
-        if (!success && selectedGroupId === profile.id) {
-          selectedGroupId = previous;
-          renderServerList();
-        }
-      });
-    });
+    select.addEventListener("click", () => selectProfile(profile));
     serverList.append(card);
   }
 }
@@ -554,6 +590,10 @@ function setIpText(label, value, mode = "") {
 }
 
 function clearConnectedLocation() {
+  if (activeTrayLocation) {
+    activeTrayLocation = null;
+    syncTrayLocations();
+  }
   connectedLocation.hidden = true;
   connectedLocationFlag.replaceChildren();
   connectedLocationFlag.classList.remove("country-flag");
@@ -586,6 +626,8 @@ function setConnectedLocation(profile) {
   connectedLocation.title = display.name;
   serverDetail.textContent = details.join(" · ");
   connectedLocation.hidden = false;
+  activeTrayLocation = display;
+  syncTrayLocations();
 }
 
 function applyAutoProfileChange(profile) {
@@ -1558,6 +1600,11 @@ window.vpnApi.onUpdateProgress(progress => {
   }
 });
 window.vpnApi.onTrayAction(action => {
+  if (typeof action === "string" && action.startsWith("location:")) {
+    const profile = serverProfiles.find(p => p.id === action.slice("location:".length));
+    if (profile) selectProfile(profile);
+    return;
+  }
   if (action === "connect" || action === "disconnect") void changeConnection(action);
 });
 window.vpnApi.getState().then(applyPolledState);
@@ -1682,6 +1729,7 @@ function applyImportedProfiles(imported, previousSelection = selectedGroupId) {
   serverProfiles = imported.profiles;
   groupState = groupStore.writeState(groupState);
   selectedGroupId = serverProfiles.some(profile => profile.id === previousSelection) ? previousSelection : serverProfiles[0].id;
+  syncTrayLocations();
   pingResults.clear();
   revealNextRender = true;
   renderServerList();
@@ -2030,6 +2078,7 @@ async function removeManagedSubscription() {
     editingSubscriptionId = "";
     serverProfiles = [];
     selectedGroupId = "";
+    syncTrayLocations();
     pingResults.clear();
     subscriptionUrl.value = "";
     renderServerList();

@@ -57,6 +57,7 @@
     onPing: callback => { pingSubscribers.add(callback); return () => pingSubscribers.delete(callback); },
     loadVault: () => call('vpn_vault_load'),
     saveVault: data => call('vpn_vault_save', { data }),
+    setTrayLocations: (entries, title, flag) => call('vpn_tray_locations', { entries, title, flag }),
     setCloseToTray: enabled => call('vpn_set_close_to_tray', { enabled }),
     diagnose: (profileId, autoProfileIds = []) => call('vpn_diagnose', { profileId, autoProfileIds }),
     publicIp: (masked = false) => call('vpn_public_ip', { masked }),
