@@ -1372,7 +1372,7 @@ h1, h2, h3, .welcome-brand, .wordmark, .settings-section-title,
 .power-orb:disabled { opacity: 1; cursor: default; }
 .app[data-vpn-state="disconnected"] .power-orb:disabled,
 .app[data-vpn-state="connected"] .power-orb:disabled { transform: scale(.94); filter: blur(.6px) brightness(.82); }
-.power-orb.error { outline: 3px solid var(--bad); outline-offset: 0; animation: orb-shake 480ms var(--motion); }
+.power-orb.error { background: #542327; animation: orb-shake 480ms var(--motion); }
 @keyframes orb-spin { to { transform: rotate(360deg); } }
 @keyframes logo-pulse { 50% { opacity: .45; } }
 @keyframes orb-shake {
@@ -1518,3 +1518,33 @@ h1, h2, h3, .welcome-brand, .wordmark, .settings-section-title,
 #prepareGeo, #auditNetwork { margin: 10px 8px 0 0; }
 #networkError { overflow-wrap: anywhere; }
 .setting-card[for=bypassLan] small { white-space: normal; }
+
+#menuBtn { position: relative; }
+#menuBtn.update-ready::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--brand);
+}
+#menuBtn.update-ready + .app-menu #settingsMenuItem small { color: var(--brand); }
+.settings-body > .setting-card:nth-child(-n+5) { min-height: 64px; padding-block: 10px; }
+.device-value-wrap code { width: auto; font-size: 12px; }
+.disconnect-hint { display: none; color: #aaa; font-size: 11px; margin-top: -6px; }
+.app[data-vpn-state="connected"] .disconnect-hint { display: block; }
+.power-orb.connected::after {
+  content: "Отключить";
+  position: absolute;
+  bottom: 12%;
+  font: 550 12px "Onest", sans-serif;
+  color: #bcf5db;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+.power-orb.connected:is(:hover, :focus-visible)::after { opacity: 1; }
+.power-orb.error:focus-visible { outline: 2px solid var(--bad); }
+#connectionFailure:not([hidden]) + #statusText { display: none; }
+#connectionFailure { color: #ffaaaa; font-size: 13px; overflow-wrap: anywhere; max-height: 4.5em; overflow: auto; }

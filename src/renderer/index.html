@@ -120,8 +120,11 @@
       <div class="connection-copy" id="connectionCopy">
         <div class="status-row">
           <span class="signal-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+          <p id="connectionFailure" role="alert" hidden></p>
           <p class="connect-status" id="statusText" aria-live="polite">Нажмите, чтобы подключиться</p>
         </div>
+        <small class="disconnect-hint">Нажмите, чтобы отключить</small>
+        <button type="button" id="retryServer" class="setting-action" hidden>Попробовать другой сервер</button>
         <div class="connected-location" id="connectedLocation" hidden aria-live="polite">
           <span class="connected-location-flag" id="connectedLocationFlag" aria-hidden="true"></span>
           <span class="connected-location-name" id="connectedLocationName"></span>
@@ -175,24 +178,40 @@
         </button>
       </header>
       <div class="settings-body">
-        <p class="settings-section-title">Устройство</p>
-        <div class="setting-card device-card">
+        <p class="settings-section-title">Основные</p>
+        <label class="setting-card setting-toggle" for="autoStartToggle">
+          <span class="setting-copy"><strong>Запуск при старте Windows</strong><small id="autoStartDescription">Запускать ShadowVPN после входа в систему</small></span>
+          <input class="sr-only" id="autoStartToggle" type="checkbox" />
+          <span class="toggle-track" aria-hidden="true"><span></span></span>
+        </label>
+        <label class="setting-card setting-toggle" for="autoConnectToggle">
+          <span class="setting-copy"><strong>Автоподключение</strong><small>Включать VPN через «Авто» при запуске ShadowVPN</small></span>
+          <input class="sr-only" id="autoConnectToggle" type="checkbox" />
+          <span class="toggle-track" aria-hidden="true"><span></span></span>
+        </label>
+        <div class="setting-card mode-card">
           <span class="setting-copy">
-            <strong>HWID устройства</strong>
-            <small>Передаётся серверу подписки для привязки устройства</small>
+            <strong id="modeTitle">Режим VPN</strong>
+            <small id="connectionModeDescription"></small>
           </span>
-          <span class="device-value-wrap">
-            <code id="deviceHwid">Загрузка…</code>
-            <button id="copyHwidBtn" type="button">Копировать</button>
-          </span>
+          <div class="mode-switch" id="connectionModeSelect" role="radiogroup" aria-labelledby="modeTitle" aria-describedby="connectionModeDescription">
+            <label><input class="sr-only" type="radio" name="connectionMode" value="tun"><span>TUN</span></label>
+            <label><input class="sr-only" type="radio" name="connectionMode" value="proxy"><span>Системный прокси</span></label>
+          </div>
         </div>
-        <div class="setting-card app-update-card">
+        <label class="setting-card setting-toggle" for="killSwitchToggle">
           <span class="setting-copy">
-            <strong>Обновление клиента</strong>
-            <small id="appUpdateDescription">Проверка новой версии выполняется вручную</small>
+            <strong>Блокировка интернета при обрыве</strong>
+            <small>Kill Switch требует TUN и весь трафик через VPN.</small>
           </span>
-          <button class="setting-action app-update-button" id="checkUpdateBtn" type="button">Проверить обновление</button>
-        </div>
+          <input class="sr-only" id="killSwitchToggle" type="checkbox" />
+          <span class="toggle-track" aria-hidden="true"><span></span></span>
+        </label>
+        <label class="setting-card setting-toggle" for="autoReconnectToggle">
+          <span class="setting-copy"><strong>Автопереподключение</strong><small>Восстанавливать VPN после сна, смены сети или обрыва связи</small></span>
+          <input class="sr-only" id="autoReconnectToggle" type="checkbox" />
+          <span class="toggle-track" aria-hidden="true"><span></span></span>
+        </label>
         <p class="settings-section-title setting-spaced">Подписка</p>
         <label class="setting-card" for="autoUpdateSelect">
           <span class="setting-copy">
@@ -205,11 +224,6 @@
           </span>
         </label>
         <p class="settings-section-title setting-spaced">Приложение</p>
-        <label class="setting-card setting-toggle" for="autoStartToggle">
-          <span class="setting-copy"><strong>Запуск при старте Windows</strong><small id="autoStartDescription">Запускать ShadowVPN после входа в систему</small></span>
-          <input class="sr-only" id="autoStartToggle" type="checkbox" />
-          <span class="toggle-track" aria-hidden="true"><span></span></span>
-        </label>
         <label class="setting-card setting-toggle" for="closeToTrayToggle">
           <span class="setting-copy"><strong>Сворачивать в трей при закрытии</strong><small>Крестик прячет окно, VPN продолжает работать. Выход — через значок в трее</small></span>
           <input class="sr-only" id="closeToTrayToggle" type="checkbox" />
@@ -221,21 +235,6 @@
           <span class="toggle-track" aria-hidden="true"><span></span></span>
         </label>
         <p class="settings-section-title setting-spaced">Сеть</p>
-        <div class="setting-card mode-card">
-          <span class="setting-copy">
-            <strong id="modeTitle">Режим подключения</strong>
-            <small id="connectionModeDescription"></small>
-          </span>
-          <div class="mode-switch" id="connectionModeSelect" role="radiogroup" aria-labelledby="modeTitle" aria-describedby="connectionModeDescription">
-            <label><input class="sr-only" type="radio" name="connectionMode" value="tun"><span>TUN</span></label>
-            <label><input class="sr-only" type="radio" name="connectionMode" value="proxy"><span>Системный прокси</span></label>
-          </div>
-        </div>
-        <label class="setting-card setting-toggle" for="autoReconnectToggle">
-          <span class="setting-copy"><strong>Автопереподключение</strong><small>Восстанавливать VPN после сна, смены сети или обрыва связи</small></span>
-          <input class="sr-only" id="autoReconnectToggle" type="checkbox" />
-          <span class="toggle-track" aria-hidden="true"><span></span></span>
-        </label>
         <label class="setting-card" for="dnsSelect">
           <span class="setting-copy">
             <strong>DNS внутри VPN</strong>
@@ -346,15 +345,25 @@
           <input class="sr-only" id="fragmentationToggle" type="checkbox" />
           <span class="toggle-track" aria-hidden="true"><span></span></span>
         </label>
-        <label class="setting-card setting-toggle" for="killSwitchToggle">
-          <span class="setting-copy">
-            <strong>Kill Switch</strong>
-            <small>Блокирует прямой доступ при обрыве. Требует TUN и весь трафик через VPN.</small>
-          </span>
-          <input class="sr-only" id="killSwitchToggle" type="checkbox" />
-          <span class="toggle-track" aria-hidden="true"><span></span></span>
-        </label>
         <p class="settings-note">Изменение применится при следующем подключении. Системный DNS Windows не затрагивается.</p>
+        <p class="settings-section-title setting-spaced">О приложении</p>
+        <div class="setting-card app-update-card">
+          <span class="setting-copy">
+            <strong>Обновление клиента</strong>
+            <small id="appUpdateDescription">Новые версии проверяются автоматически</small>
+          </span>
+          <button class="setting-action app-update-button" id="checkUpdateBtn" type="button">Проверить обновление</button>
+        </div>
+        <div class="setting-card device-card">
+          <span class="setting-copy">
+            <strong>HWID устройства</strong>
+            <small>Передаётся серверу подписки для привязки устройства</small>
+          </span>
+          <span class="device-value-wrap">
+            <code id="deviceHwid">Загрузка…</code>
+            <button id="copyHwidBtn" type="button">Копировать</button>
+          </span>
+        </div>
       </div>
     </section>
   </div>

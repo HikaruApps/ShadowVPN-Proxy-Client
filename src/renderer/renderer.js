@@ -1,6 +1,9 @@
 let serverProfiles = [];
 let requestBusy = false;
 
+const connectionFailure = document.getElementById("connectionFailure");
+const retryServer = document.getElementById("retryServer");
+const autoConnectToggle = document.getElementById("autoConnectToggle");
 const powerBtn = document.getElementById("powerBtn");
 const statusText = document.getElementById("statusText");
 const serverList = document.getElementById("serverList");
@@ -399,6 +402,7 @@ function renderServerList() {
       const switching = currentState === "connected" && selectedGroupId !== profile.id;
       if (currentState === "connected" && !switching) return;
       const previous = selectedGroupId;
+      clearPowerError();
       selectedGroupId = profile.id;
       serverList.querySelectorAll(".server-card").forEach(row => {
         const selected = row.dataset.groupId === profile.id;
@@ -496,12 +500,41 @@ function reducedMotion() {
   new ResizeObserver(() => { frame.style.height = `${content.offsetHeight}px`; }).observe(content);
 })();
 
-function flashPowerError() {
+function clearPowerError() {
+  if (!powerBtn.classList.contains("error")) return;
   powerBtn.classList.remove("error");
-  void powerBtn.offsetWidth;
-  powerBtn.classList.add("error");
-  window.setTimeout(() => powerBtn.classList.remove("error"), 1800);
+  connectionFailure.hidden = true;
+  retryServer.hidden = true;
+  statusText.textContent = STATUS_LABEL[currentState];
 }
+
+function retryCandidates() {
+  const visible = filterServerProfiles(serverProfiles, selectedCategory, favorites);
+  const allowed = new Set(autoProfilesFor(selectedGroupId).map(p => p.id));
+  return visible.filter(p => p.id !== selectedGroupId && allowed.has(p.id));
+}
+
+function showPowerError(message) {
+  statusText.textContent = message || "Не удалось подключиться";
+  if (currentState !== "disconnected") return;
+  connectionFailure.textContent = statusText.textContent;
+  connectionFailure.hidden = false;
+  powerBtn.classList.add("error");
+  retryServer.hidden = !retryCandidates().length;
+}
+
+retryServer.addEventListener("click", () => {
+  if (requestBusy || currentState !== "disconnected") return;
+  const peers = retryCandidates();
+  const index = serverProfiles.findIndex(p => p.id === selectedGroupId);
+  const candidates = new Set(peers);
+  const next = serverProfiles.find((p, i) => i > index && candidates.has(p)) || peers[0];
+  if (!next) return;
+  selectedGroupId = next.id;
+  renderServerList();
+  serverList.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
+  void changeConnection("connect");
+});
 
 function updateCategoryControl() {
   for (const tab of serverCategoryTabs.querySelectorAll("[data-server-category]")) {
@@ -703,6 +736,7 @@ let reconnectedSession = false;
 
 function applyState(state) {
   const previousState = currentState;
+  if (state !== "disconnected") clearPowerError();
   currentState = state;
   document.getElementById("routeResult").textContent = "";
   document.getElementById("auditResult").textContent = "";
@@ -1103,8 +1137,7 @@ async function loadDeviceInfo() {
   const reply = await window.vpnApi.deviceInfo();
   if (reply.ok && /^[0-9a-f]{64}$/i.test(reply.result?.hwid || "")) {
     currentHWID = reply.result.hwid;
-    deviceHwid.textContent = currentHWID;
-    deviceHwid.title = currentHWID;
+    deviceHwid.textContent = currentHWID.slice(0, 6) + "…" + currentHWID.slice(-5);
     copyHwidBtn.disabled = false;
   } else {
     deviceHwid.textContent = "Недоступен";
@@ -1112,8 +1145,8 @@ async function loadDeviceInfo() {
   }
 }
 
-async function handleClientUpdate() {
-  if (updateBusy) return;
+async function handleClientUpdate(background = false) {
+  if (updateBusy || (background && availableUpdateVersion)) return;
   updateBusy = true;
   checkUpdateBtn.disabled = true;
   if (availableUpdateVersion) {
@@ -1140,6 +1173,10 @@ async function handleClientUpdate() {
   }
   if (reply.result?.available && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(reply.result.version || "")) {
     availableUpdateVersion = reply.result.version;
+    menuBtn.classList.add("update-ready");
+    menuBtn.setAttribute("aria-label", "Открыть меню, доступно обновление");
+    menuBtn.title = "Доступно обновление " + availableUpdateVersion;
+    settingsMenuItem.querySelector("small").textContent = menuBtn.title;
     appUpdateDescription.textContent = `Доступна версия ${availableUpdateVersion}`;
     checkUpdateBtn.textContent = "Обновить клиент";
   } else {
@@ -1170,7 +1207,8 @@ function openSettings() {
   updateRoutingControl();
   void loadDeviceInfo();
   void loadAutoStart();
-  dnsSelect.focus({ preventScroll: true });
+  settingsOverlay.querySelector(".settings-body").scrollTop = 0;
+  closeSettingsBtn.focus({ preventScroll: true });
 }
 
 async function closeSettings() {
@@ -1355,6 +1393,7 @@ async function changeConnection(action = "toggle") {
     killSwitchToggle.focus();
     return;
   }
+  clearPowerError();
   const switching = action === "switch";
   const selectedIsAuto = !disconnecting && [AUTO_PROFILE_ID, AUTO_NO_RU_PROFILE_ID].includes(selectedGroupId);
   const selectedAutoGroup = selectedIsAuto ? groupStore.activeGroup(groupState) : null;
@@ -1422,14 +1461,14 @@ async function changeConnection(action = "toggle") {
         ? await window.vpnApi.switchServer(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network)
         : await window.vpnApi.connect(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network);
     if (!reply.ok) {
-      statusText.textContent = reply.error;
-      if (!disconnecting) flashPowerError();
+      if (disconnecting) statusText.textContent = reply.error;
+      else showPowerError(reply.error);
     } else if (!disconnecting) {
       setConnectedLocation(reply.result);
       void loadProtectedIp();
     }
     return reply.ok;
-  } catch { statusText.textContent = "Не удалось связаться с ядром"; }
+  } catch { showPowerError("Не удалось связаться с ядром"); }
   finally {
     requestBusy = false;
     powerBtn.disabled = false;
@@ -1794,6 +1833,7 @@ async function importSavedSubscriptions() {
   subscriptionUrl.disabled = true;
   button.textContent = "Загружаем серверы…";
   subscriptionError.textContent = "";
+  let shouldConnect = false;
   try {
     let restoredAll = false;
     let imported;
@@ -1819,6 +1859,7 @@ async function importSavedSubscriptions() {
     else finishSubscriptionLoad(imported);
     await openDashboard();
     void loadDirectIp();
+    shouldConnect = autoConnectToggle.checked && !restoredAll;
     if (pingOnOpenEnabled) window.setTimeout(() => void runPingTest(), 450);
   } catch (error) {
     subscriptionError.textContent = error.message || "Ошибка импорта подписок";
@@ -1829,6 +1870,7 @@ async function importSavedSubscriptions() {
     button.textContent = "Добавить подписку";
     updatePingButton();
   }
+  if (shouldConnect) void changeConnection("connect");
 }
 
 function currentEditedSubscription() {
@@ -2392,6 +2434,10 @@ killSwitchToggle.checked = killSwitchEnabled;
 pingOnOpenToggle.checked = pingOnOpenEnabled;
 closeToTrayToggle.checked = closeToTrayEnabled;
 autoReconnectToggle.checked = autoReconnectEnabled;
+autoConnectToggle.checked = window.shadowVpnSettings.readAutoConnect();
+autoConnectToggle.addEventListener("change", () => window.shadowVpnSettings.writeAutoConnect(autoConnectToggle.checked));
+void handleClientUpdate(true);
+window.setInterval(() => void handleClientUpdate(true), 6 * 60 * 60 * 1000);
 updateConnectionModeControl();
 void window.vpnApi.setCloseToTray(closeToTrayEnabled);
 dashboard.dataset.vpnState = currentState;
