@@ -218,7 +218,7 @@ body {
   gap: clamp(18px, 4vh, 28px);
 }
 
-.connection-map { position: absolute; z-index: -1; inset: 5% -5% 8%; display: grid; place-items: center; opacity: 0; transform: scale(.97); pointer-events: none; transition: opacity 900ms var(--motion), transform 1200ms var(--motion); mask-image: radial-gradient(ellipse at center, #000 24%, rgba(0,0,0,.92) 58%, transparent 88%); }
+.connection-map { position: absolute; z-index: -1; inset: 5% -5% 8%; display: grid; place-items: center; opacity: 0; transform: scale(.97); pointer-events: none; transition: opacity 900ms var(--motion), transform 1200ms var(--motion); mask-image: radial-gradient(ellipse at center, #000 24%, rgba(0,0,0,.92) 58%, transparent 88%), linear-gradient(#000 38%, transparent 55%); mask-composite: intersect; }
 .connection-map img { width: 155%; height: 155%; max-width: none; object-fit: contain; opacity: .48; filter: grayscale(1) contrast(1.12); }
 .app[data-vpn-state="connecting"] .connection-map, .app[data-vpn-state="connected"] .connection-map, .app[data-vpn-state="reconnecting"] .connection-map { opacity: .82; transform: scale(1); }
 .connect-stage > :not(.connection-map) { position: relative; z-index: 1; }
@@ -1555,7 +1555,7 @@ h1, h2, h3, .welcome-brand, .wordmark, .settings-section-title,
 .app[data-vpn-state="connected"] {
   .signal-bars, .privacy-dot, .ip-label, .traffic-separator, .traffic-metric svg { display: none; }
   .status-row { gap: 5px; color: var(--brand); }
-  .connect-status, .connection-duration, .connection-divider { font-size: 13px; color: inherit; }
+  .connect-status, .connection-duration, .connection-divider { font-size: 13px; font-weight: 550; color: inherit; }
   .connected-location-name { font-size: 20px; font-weight: 600; color: #eee; }
   .connection-details { gap: 6px; background: none; padding: 0; min-height: 0; height: auto; margin-top: 0; }
   #serverDetail, .ip-value { color: #aaa; font-size: 13px; }
