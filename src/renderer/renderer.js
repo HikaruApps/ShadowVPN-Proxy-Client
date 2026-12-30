@@ -1,8 +1,6 @@
 let serverProfiles = [];
 let requestBusy = false;
 
-const connectionFailure = document.getElementById("connectionFailure");
-const retryServer = document.getElementById("retryServer");
 const autoConnectToggle = document.getElementById("autoConnectToggle");
 const powerBtn = document.getElementById("powerBtn");
 const statusText = document.getElementById("statusText");
@@ -402,7 +400,6 @@ function renderServerList() {
       const switching = currentState === "connected" && selectedGroupId !== profile.id;
       if (currentState === "connected" && !switching) return;
       const previous = selectedGroupId;
-      clearPowerError();
       selectedGroupId = profile.id;
       serverList.querySelectorAll(".server-card").forEach(row => {
         const selected = row.dataset.groupId === profile.id;
@@ -500,41 +497,12 @@ function reducedMotion() {
   new ResizeObserver(() => { frame.style.height = `${content.offsetHeight}px`; }).observe(content);
 })();
 
-function clearPowerError() {
-  if (!powerBtn.classList.contains("error")) return;
+function flashPowerError() {
   powerBtn.classList.remove("error");
-  connectionFailure.hidden = true;
-  retryServer.hidden = true;
-  statusText.textContent = STATUS_LABEL[currentState];
-}
-
-function retryCandidates() {
-  const visible = filterServerProfiles(serverProfiles, selectedCategory, favorites);
-  const allowed = new Set(autoProfilesFor(selectedGroupId).map(p => p.id));
-  return visible.filter(p => p.id !== selectedGroupId && allowed.has(p.id));
-}
-
-function showPowerError(message) {
-  statusText.textContent = message || "Не удалось подключиться";
-  if (currentState !== "disconnected") return;
-  connectionFailure.textContent = statusText.textContent;
-  connectionFailure.hidden = false;
+  void powerBtn.offsetWidth;
   powerBtn.classList.add("error");
-  retryServer.hidden = !retryCandidates().length;
+  window.setTimeout(() => powerBtn.classList.remove("error"), 1800);
 }
-
-retryServer.addEventListener("click", () => {
-  if (requestBusy || currentState !== "disconnected") return;
-  const peers = retryCandidates();
-  const index = serverProfiles.findIndex(p => p.id === selectedGroupId);
-  const candidates = new Set(peers);
-  const next = serverProfiles.find((p, i) => i > index && candidates.has(p)) || peers[0];
-  if (!next) return;
-  selectedGroupId = next.id;
-  renderServerList();
-  serverList.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
-  void changeConnection("connect");
-});
 
 function updateCategoryControl() {
   for (const tab of serverCategoryTabs.querySelectorAll("[data-server-category]")) {
@@ -736,7 +704,6 @@ let reconnectedSession = false;
 
 function applyState(state) {
   const previousState = currentState;
-  if (state !== "disconnected") clearPowerError();
   currentState = state;
   document.getElementById("routeResult").textContent = "";
   document.getElementById("auditResult").textContent = "";
@@ -1393,7 +1360,6 @@ async function changeConnection(action = "toggle") {
     killSwitchToggle.focus();
     return;
   }
-  clearPowerError();
   const switching = action === "switch";
   const selectedIsAuto = !disconnecting && [AUTO_PROFILE_ID, AUTO_NO_RU_PROFILE_ID].includes(selectedGroupId);
   const selectedAutoGroup = selectedIsAuto ? groupStore.activeGroup(groupState) : null;
@@ -1461,14 +1427,14 @@ async function changeConnection(action = "toggle") {
         ? await window.vpnApi.switchServer(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network)
         : await window.vpnApi.connect(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network);
     if (!reply.ok) {
-      if (disconnecting) statusText.textContent = reply.error;
-      else showPowerError(reply.error);
+      statusText.textContent = reply.error;
+      if (!disconnecting) flashPowerError();
     } else if (!disconnecting) {
       setConnectedLocation(reply.result);
       void loadProtectedIp();
     }
     return reply.ok;
-  } catch { showPowerError("Не удалось связаться с ядром"); }
+  } catch { statusText.textContent = "Не удалось связаться с ядром"; }
   finally {
     requestBusy = false;
     powerBtn.disabled = false;
