@@ -8,6 +8,7 @@
   const pingMethodStorageKey = "shadowvpn.pingMethod";
   const pingOnOpenStorageKey = "shadowvpn.pingOnOpen";
   const closeToTrayStorageKey = "shadowvpn.closeToTray";
+  const autoConnectStorageKey = "shadowvpn.autoConnect";
   const autoReconnectStorageKey = "shadowvpn.autoReconnect";
   const connectionModeStorageKey = "shadowvpn.connectionMode";
   const routingModeStorageKey = "shadowvpn.routingMode";
@@ -339,6 +340,11 @@
     writePingOnOpen,
     readCloseToTray,
     writeCloseToTray,
+    readAutoConnect(storage = window.localStorage) {
+      try { return storage.getItem(autoConnectStorageKey) === "true"; }
+      catch { return false; }
+    },
+    writeAutoConnect(value, storage = window.localStorage) { return writeFlag(autoConnectStorageKey, value, storage); },
     readAutoReconnect,
     writeAutoReconnect,
     connectionModes,

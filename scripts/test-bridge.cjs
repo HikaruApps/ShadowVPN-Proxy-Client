@@ -103,7 +103,16 @@ vm.runInNewContext(fs.readFileSync('src/renderer/tauri-bridge.js', 'utf8'), { wi
   let updateProgress; const stopUpdateProgress = window.vpnApi.onUpdateProgress(value => { updateProgress = value; });
   listeners.get('vpn:update-progress')({ payload: { downloaded: 512, total: 1024 } });
   assert.equal(updateProgress.downloaded, 512); stopUpdateProgress();
+  const entries = [['fi', 'Финляндия', 'fi']];
+  const flag = 'fi';
+  await window.vpnApi.setTrayLocations(entries, 'Финляндия', flag, 'fi');
+  assert.equal(calls.at(-1)[1].selected, 'fi');
+  assert.equal(calls.at(-1)[0], 'vpn_tray_locations');
+  assert.equal(calls.at(-1)[1].entries, entries);
+  assert.equal(calls.at(-1)[1].title, 'Финляндия');
+  assert.equal(calls.at(-1)[1].flag, flag);
   let trayAction; const stopTrayActions = window.vpnApi.onTrayAction(value => { trayAction = value; });
+  listeners.get('vpn:tray-action')({ payload: 'location:fi' }); assert.equal(trayAction, 'location:fi');
   listeners.get('vpn:tray-action')({ payload: 'connect' }); assert.equal(trayAction, 'connect');
   stopTrayActions(); listeners.get('vpn:tray-action')({ payload: 'disconnect' }); assert.equal(trayAction, 'connect');
   let coreRestarts = 0; const stopCoreRestarts = window.vpnApi.onCoreRestart(() => { coreRestarts += 1; });

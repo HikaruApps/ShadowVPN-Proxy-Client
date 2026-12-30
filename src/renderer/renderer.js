@@ -1,6 +1,7 @@
 let serverProfiles = [];
 let requestBusy = false;
 
+const autoConnectToggle = document.getElementById("autoConnectToggle");
 const powerBtn = document.getElementById("powerBtn");
 const statusText = document.getElementById("statusText");
 const serverList = document.getElementById("serverList");
@@ -60,6 +61,7 @@ const clearLogsBtn = document.getElementById("clearLogsBtn");
 const closeLogsBtn = document.getElementById("closeLogsBtn");
 const connectedLocation = document.getElementById("connectedLocation");
 const connectedLocationFlag = document.getElementById("connectedLocationFlag");
+const serverDetail = document.getElementById("serverDetail");
 const connectedLocationName = document.getElementById("connectedLocationName");
 const connectionDetails = document.getElementById("connectionDetails");
 const ipLabel = document.getElementById("ipLabel");
@@ -69,9 +71,9 @@ const connectionDuration = document.getElementById("connectionDuration");
 const connectionTime = document.getElementById("connectionTime");
 const trafficStats = document.getElementById("trafficStats");
 const downloadSpeed = document.getElementById("downloadSpeed");
-const downloadTotal = document.getElementById("downloadTotal");
+const downloadMetric = downloadSpeed.closest(".traffic-metric");
 const uploadSpeed = document.getElementById("uploadSpeed");
-const uploadTotal = document.getElementById("uploadTotal");
+const uploadMetric = uploadSpeed.closest(".traffic-metric");
 const groupsOverlay = document.getElementById("groupsOverlay");
 const closeGroupsBtn = document.getElementById("closeGroupsBtn");
 const createGroupBtn = document.getElementById("createGroupBtn");
@@ -327,6 +329,39 @@ function refreshPingRows() {
   }
 }
 
+function selectProfile(profile) {
+  if (requestBusy || !["connected","disconnected"].includes(currentState)) return;
+  const switching = currentState === "connected" && selectedGroupId !== profile.id;
+  if (currentState === "connected" && !switching) return;
+  const previous = selectedGroupId;
+  selectedGroupId = profile.id;
+  serverList.querySelectorAll(".server-card").forEach(row => {
+    const selected = row.dataset.groupId === profile.id;
+    row.classList.toggle("selected", selected);
+    row.querySelector(".server-select").setAttribute("aria-pressed", String(selected));
+  });
+  updateSelectionNote();
+  syncTrayLocations();
+  if (switching) void changeConnection("switch").then(success => {
+    if (!success && selectedGroupId === profile.id) {
+      selectedGroupId = previous;
+      syncTrayLocations();
+      renderServerList();
+    }
+  });
+}
+
+let activeTrayLocation = null;
+function syncTrayLocations() {
+  const selected = serverProfiles.find(p => p.id === selectedGroupId);
+  const display = activeTrayLocation || (selected && serverFlagAndName(selected.name));
+  const entries = serverProfiles.map(profile => {
+    const { name, flagCode } = serverFlagAndName(profile.name);
+    return [profile.id, name, flagCode];
+  });
+  void window.vpnApi.setTrayLocations(entries, display?.name || "Нет локаций", display?.flagCode || "", selectedGroupId);
+}
+
 function renderServerList() {
   const reveal = revealNextRender && !reducedMotion();
   revealNextRender = false;
@@ -394,25 +429,7 @@ function renderServerList() {
     select.append(icon, text, ping);
     card.append(select);
     if (!profile.auto) card.append(favoriteButton(profile, display.name));
-    select.addEventListener("click", () => {
-      if (requestBusy || !["connected","disconnected"].includes(currentState)) return;
-      const switching = currentState === "connected" && selectedGroupId !== profile.id;
-      if (currentState === "connected" && !switching) return;
-      const previous = selectedGroupId;
-      selectedGroupId = profile.id;
-      serverList.querySelectorAll(".server-card").forEach(row => {
-        const selected = row.dataset.groupId === profile.id;
-        row.classList.toggle("selected", selected);
-        row.querySelector(".server-select").setAttribute("aria-pressed", String(selected));
-      });
-      updateSelectionNote();
-      if (switching) void changeConnection("switch").then(success => {
-        if (!success && selectedGroupId === profile.id) {
-          selectedGroupId = previous;
-          renderServerList();
-        }
-      });
-    });
+    select.addEventListener("click", () => selectProfile(profile));
     serverList.append(card);
   }
 }
@@ -487,14 +504,17 @@ function reducedMotion() {
   });
 })();
 
-// The block under the button changes height as the IP, location and traffic
-// come and go; the frame follows it smoothly so the button glides instead of jumping.
-(() => {
-  const frame = document.getElementById("connectionCopyFrame");
-  const content = document.getElementById("connectionCopy");
-  if (!frame || !content || typeof ResizeObserver !== "function") return;
-  new ResizeObserver(() => { frame.style.height = `${content.offsetHeight}px`; }).observe(content);
-})();
+function showConnectionError(message) {
+  statusText.textContent = message || "Ошибка подключения";
+  if (currentState === "disconnected") {
+    statusText.dataset.failure = statusText.textContent;
+  }
+}
+
+// Clear the error styling when a new status replaces the message.
+new MutationObserver(() => {
+  if (statusText.dataset.failure !== statusText.textContent) delete statusText.dataset.failure;
+}).observe(statusText, { childList: true });
 
 function flashPowerError() {
   powerBtn.classList.remove("error");
@@ -543,15 +563,20 @@ function isIPv4(value) {
 
 function setIpText(label, value, mode = "") {
   ipLabel.textContent = label;
-  ipValue.textContent = value;
+  ipValue.textContent = value.replaceAll("*", "•");
   connectionDetails.classList.remove("protected", "unavailable");
   if (mode) connectionDetails.classList.add(mode);
 }
 
 function clearConnectedLocation() {
+  if (activeTrayLocation) {
+    activeTrayLocation = null;
+    syncTrayLocations();
+  }
   connectedLocation.hidden = true;
   connectedLocationFlag.replaceChildren();
   connectedLocationFlag.classList.remove("country-flag");
+  serverDetail.textContent = "";
   connectedLocationName.textContent = "";
 }
 
@@ -574,8 +599,14 @@ function setConnectedLocation(profile) {
   } else {
     connectedLocationFlag.textContent = display.flag;
   }
-  connectedLocationName.textContent = display.name;
+  const [name, ...details] = display.name.split("|").map(part => part.trim()).filter(Boolean);
+  if (details.length && /^(tcp|grpc|ws|xhttp|udp|httpupgrade)$/i.test(details.at(-1))) details.pop();
+  connectedLocationName.textContent = name || display.name;
+  connectedLocation.title = display.name;
+  serverDetail.textContent = details.join(" · ");
   connectedLocation.hidden = false;
+  activeTrayLocation = display;
+  syncTrayLocations();
 }
 
 function applyAutoProfileChange(profile) {
@@ -605,14 +636,14 @@ function startIpEncryption(label = "Шифрование IP") {
   const renderFrame = () => {
     const hiddenParts = Math.min(4, Math.floor(tick / 3));
     ipValue.textContent = source.map((part, index) => {
-      if (index >= 4 - hiddenParts) return "***";
+      if (index >= 4 - hiddenParts) return "•••";
       return [...part].map((digit, position) => (tick + index + position) % 3 === 0 ? String(Math.floor(Math.random() * 10)) : digit).join("");
     }).join(".");
     tick += 1;
     if (tick > 13) {
       window.clearInterval(encryptionTimer);
       encryptionTimer = null;
-      ipValue.textContent = "***.***.***.***";
+      ipValue.textContent = "•••.•••.•••.•••";
     }
   };
   renderFrame();
@@ -650,9 +681,9 @@ function stopConnectionTimer() {
 
 function resetTrafficDisplay(show = false) {
   downloadSpeed.textContent = "0 Б/с";
-  downloadTotal.textContent = "0 Б";
+  downloadMetric.title = "Получено за сеанс 0 Б";
   uploadSpeed.textContent = "0 Б/с";
-  uploadTotal.textContent = "0 Б";
+  uploadMetric.title = "Отправлено за сеанс 0 Б";
   trafficStats.hidden = !show;
 }
 
@@ -660,9 +691,9 @@ function applyTraffic(sample) {
   if (currentState !== "connected") return;
   const traffic = normalizeTraffic(sample);
   downloadSpeed.textContent = formatSpeed(traffic.downloadBps);
-  downloadTotal.textContent = formatBytes(traffic.downloadBytes);
+  downloadMetric.title = "Получено за сеанс " + formatBytes(traffic.downloadBytes);
   uploadSpeed.textContent = formatSpeed(traffic.uploadBps);
-  uploadTotal.textContent = formatBytes(traffic.uploadBytes);
+  uploadMetric.title = "Отправлено за сеанс " + formatBytes(traffic.uploadBytes);
   trafficStats.hidden = false;
 }
 
@@ -722,7 +753,7 @@ function applyState(state) {
     startIpEncryption(state === "reconnecting" ? "Переподключение" : undefined);
   } else if (state === "connected") {
     stopIpEncryption();
-    setIpText("Защищённый IP", "***.***.***.***", "protected");
+    setIpText("Защищённый IP", "•••.•••.•••.•••", "protected");
     if (previousState !== "connected") {
       startConnectionTimer();
       resetTrafficDisplay(true);
@@ -1103,8 +1134,7 @@ async function loadDeviceInfo() {
   const reply = await window.vpnApi.deviceInfo();
   if (reply.ok && /^[0-9a-f]{64}$/i.test(reply.result?.hwid || "")) {
     currentHWID = reply.result.hwid;
-    deviceHwid.textContent = currentHWID;
-    deviceHwid.title = currentHWID;
+    deviceHwid.textContent = currentHWID.slice(0, 6) + "…" + currentHWID.slice(-5);
     copyHwidBtn.disabled = false;
   } else {
     deviceHwid.textContent = "Недоступен";
@@ -1112,8 +1142,8 @@ async function loadDeviceInfo() {
   }
 }
 
-async function handleClientUpdate() {
-  if (updateBusy) return;
+async function handleClientUpdate(background = false) {
+  if (updateBusy || (background && availableUpdateVersion)) return;
   updateBusy = true;
   checkUpdateBtn.disabled = true;
   if (availableUpdateVersion) {
@@ -1140,6 +1170,10 @@ async function handleClientUpdate() {
   }
   if (reply.result?.available && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(reply.result.version || "")) {
     availableUpdateVersion = reply.result.version;
+    menuBtn.classList.add("update-ready");
+    menuBtn.setAttribute("aria-label", "Открыть меню, доступно обновление");
+    menuBtn.title = "Доступно обновление " + availableUpdateVersion;
+    settingsMenuItem.querySelector("small").textContent = menuBtn.title;
     appUpdateDescription.textContent = `Доступна версия ${availableUpdateVersion}`;
     checkUpdateBtn.textContent = "Обновить клиент";
   } else {
@@ -1170,7 +1204,8 @@ function openSettings() {
   updateRoutingControl();
   void loadDeviceInfo();
   void loadAutoStart();
-  dnsSelect.focus({ preventScroll: true });
+  settingsOverlay.querySelector(".settings-body").scrollTop = 0;
+  closeSettingsBtn.focus({ preventScroll: true });
 }
 
 async function closeSettings() {
@@ -1422,14 +1457,14 @@ async function changeConnection(action = "toggle") {
         ? await window.vpnApi.switchServer(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network)
         : await window.vpnApi.connect(selectedGroupId, selectedDNS, customDNSServers, fragmentationEnabled, killSwitchEnabled, selectedAutoProfileIds, selectedRoutingMode, directDomains, geoData.geoIPURL, geoData.geoSiteURL, subscriptionDoh, selectedConnectionMode, autoReconnectEnabled, network);
     if (!reply.ok) {
-      statusText.textContent = reply.error;
+      showConnectionError(reply.error);
       if (!disconnecting) flashPowerError();
     } else if (!disconnecting) {
       setConnectedLocation(reply.result);
       void loadProtectedIp();
     }
     return reply.ok;
-  } catch { statusText.textContent = "Не удалось связаться с ядром"; }
+  } catch { showConnectionError("Не удалось связаться с ядром"); }
   finally {
     requestBusy = false;
     powerBtn.disabled = false;
@@ -1544,6 +1579,11 @@ window.vpnApi.onUpdateProgress(progress => {
   }
 });
 window.vpnApi.onTrayAction(action => {
+  if (typeof action === "string" && action.startsWith("location:")) {
+    const profile = serverProfiles.find(p => p.id === action.slice("location:".length));
+    if (profile) selectProfile(profile);
+    return;
+  }
   if (action === "connect" || action === "disconnect") void changeConnection(action);
 });
 window.vpnApi.getState().then(applyPolledState);
@@ -1668,6 +1708,7 @@ function applyImportedProfiles(imported, previousSelection = selectedGroupId) {
   serverProfiles = imported.profiles;
   groupState = groupStore.writeState(groupState);
   selectedGroupId = serverProfiles.some(profile => profile.id === previousSelection) ? previousSelection : serverProfiles[0].id;
+  syncTrayLocations();
   pingResults.clear();
   revealNextRender = true;
   renderServerList();
@@ -1794,6 +1835,7 @@ async function importSavedSubscriptions() {
   subscriptionUrl.disabled = true;
   button.textContent = "Загружаем серверы…";
   subscriptionError.textContent = "";
+  let shouldConnect = false;
   try {
     let restoredAll = false;
     let imported;
@@ -1819,6 +1861,7 @@ async function importSavedSubscriptions() {
     else finishSubscriptionLoad(imported);
     await openDashboard();
     void loadDirectIp();
+    shouldConnect = autoConnectToggle.checked && !restoredAll;
     if (pingOnOpenEnabled) window.setTimeout(() => void runPingTest(), 450);
   } catch (error) {
     subscriptionError.textContent = error.message || "Ошибка импорта подписок";
@@ -1829,6 +1872,7 @@ async function importSavedSubscriptions() {
     button.textContent = "Добавить подписку";
     updatePingButton();
   }
+  if (shouldConnect) void changeConnection("connect");
 }
 
 function currentEditedSubscription() {
@@ -2013,6 +2057,7 @@ async function removeManagedSubscription() {
     editingSubscriptionId = "";
     serverProfiles = [];
     selectedGroupId = "";
+    syncTrayLocations();
     pingResults.clear();
     subscriptionUrl.value = "";
     renderServerList();
@@ -2392,6 +2437,10 @@ killSwitchToggle.checked = killSwitchEnabled;
 pingOnOpenToggle.checked = pingOnOpenEnabled;
 closeToTrayToggle.checked = closeToTrayEnabled;
 autoReconnectToggle.checked = autoReconnectEnabled;
+autoConnectToggle.checked = window.shadowVpnSettings.readAutoConnect();
+autoConnectToggle.addEventListener("change", () => window.shadowVpnSettings.writeAutoConnect(autoConnectToggle.checked));
+void handleClientUpdate(true);
+window.setInterval(() => void handleClientUpdate(true), 6 * 60 * 60 * 1000);
 updateConnectionModeControl();
 void window.vpnApi.setCloseToTray(closeToTrayEnabled);
 dashboard.dataset.vpnState = currentState;

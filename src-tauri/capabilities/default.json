@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Local main window: event subscriptions only. Core lifecycle stays in Rust.",
-  "windows": ["main"],
+  "description": "Local main and tray windows: event subscriptions only. Core lifecycle stays in Rust.",
+  "windows": ["main", "tray"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

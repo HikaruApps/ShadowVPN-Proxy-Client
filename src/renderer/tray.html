@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>ShadowVPN</title>
+  <link rel="stylesheet" href="tray.css">
+  <script defer src="tray.js"></script>
+</head>
+<body>
+  <main>
+    <section id="home">
+      <header><b>SHADOW<span>VPN</span></b><small id="status"></small></header>
+      <div class="group">
+        <button id="connect" disabled><svg viewBox="0 0 24 24"><path d="M12 3v9M7 5.5a9 9 0 1 0 10 0"/></svg>Включить VPN</button>
+        <button id="disconnect" disabled><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="5"/><path d="M9 12h6"/></svg>Выключить VPN</button>
+      </div>
+      <button id="location" disabled><span id="current"></span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+      <button id="quit"><svg viewBox="0 0 24 24"><path d="M10 4H5v16h5m-1-8h12m-5-5 5 5-5 5"/></svg>Выйти</button>
+    </section>
+    <section id="picker" hidden>
+      <button id="back"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>Локации</button>
+      <div id="list"></div>
+    </section>
+  </main>
+</body>
+</html>
