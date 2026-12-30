@@ -7,7 +7,6 @@ use std::sync::{
     Arc, Mutex,
 };
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, State,
 };
@@ -554,64 +553,79 @@ fn request_exit(app: tauri::AppHandle) {
     });
 }
 
-struct TrayLocations {
-    menu: Submenu<tauri::Wry>,
-    connect: MenuItem<tauri::Wry>,
-    available: AtomicBool,
-}
-
-impl TrayLocations {
-    fn update_enabled(&self, state: &str) -> tauri::Result<()> {
-        let available = self.available.load(Ordering::Acquire);
-        self.connect
-            .set_enabled(available && state == "disconnected")?;
-        self.menu
-            .set_enabled(available && matches!(state, "disconnected" | "connected"))
-    }
-}
-
-fn menu_label(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control())
-        .take(100)
-        .collect::<String>()
-        .replace('&', "&&")
+#[derive(Default)]
+struct TrayPanel {
+    data: Mutex<Value>,
+    anchor: Mutex<(f64, f64)>,
 }
 
 #[tauri::command]
 fn vpn_tray_locations(
     app: tauri::AppHandle,
-    locations: State<'_, TrayLocations>,
-    entries: Vec<(String, String)>,
+    panel: State<'_, TrayPanel>,
+    entries: Vec<(String, String, String)>,
     title: String,
-    flag: Vec<u8>,
-) -> tauri::Result<()> {
-    let menu = &locations.menu;
-    let items = entries
-        .iter()
-        .map(|(id, label)| {
-            MenuItem::with_id(
-                &app,
-                format!("location:{id}"),
-                menu_label(label),
-                true,
-                None::<&str>,
-            )
-        })
-        .collect::<tauri::Result<Vec<_>>>()?;
-    for old in menu.items()? {
-        menu.remove(&old)?;
+    flag: String,
+    selected: String,
+) {
+    *panel.data.lock().unwrap() =
+        json!({ "entries": entries, "title": title, "flag": flag, "selected": selected });
+    let _ = app.emit_to("tray", "tray:refresh", ());
+}
+
+#[tauri::command]
+fn tray_snapshot(panel: State<'_, TrayPanel>, service: State<'_, Service>) -> Value {
+    json!({"model": panel.data.lock().unwrap().clone(), "state": vpn_get_state(service)})
+}
+
+// Tray clicks use physical desktop coordinates, including negative monitor origins.
+fn place_tray(window: &tauri::WebviewWindow, x: f64, y: f64, expanded: bool) -> tauri::Result<()> {
+    let Some(monitor) = window
+        .monitor_from_point(x, y)?
+        .or(window.primary_monitor()?)
+    else {
+        return Ok(());
+    };
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let width = ((312.0 * scale).round() as u32).min(area.size.width);
+    let height =
+        ((if expanded { 422.0 } else { 246.0 } * scale).round() as u32).min(area.size.height);
+    let gap = (8.0 * scale) as i32;
+    let left = area.position.x;
+    let top = area.position.y;
+    let right = left + (area.size.width - width) as i32;
+    let bottom = top + (area.size.height - height) as i32;
+    let px = (x as i32 - width as i32 + gap).clamp(left, right);
+    let above = y as i32 - height as i32 - gap;
+    let py = if above >= top { above } else { y as i32 + gap }.clamp(top, bottom);
+    window.set_position(tauri::PhysicalPosition::new(px, py))?;
+    window.set_size(tauri::PhysicalSize::new(width, height))
+}
+
+#[tauri::command]
+fn tray_action(window: tauri::WebviewWindow, action: String) -> tauri::Result<()> {
+    if window.label() != "tray" {
+        return Ok(());
     }
-    for item in &items {
-        menu.append(item)?;
+    let app = window.app_handle();
+    match action.as_str() {
+        "expand" | "back" => {
+            let (x, y) = *app.state::<TrayPanel>().anchor.lock().unwrap();
+            place_tray(&window, x, y, action == "expand")?;
+        }
+        "quit" => {
+            window.hide()?;
+            request_exit(app.clone());
+        }
+        "hide" => window.hide()?,
+        id if matches!(id, "connect" | "disconnect") || id.starts_with("location:") => {
+            window.hide()?;
+            app.emit_to("main", "vpn:tray-action", id)?;
+        }
+        _ => {}
     }
-    menu.set_text(menu_label(&title))?;
-    locations
-        .available
-        .store(!items.is_empty(), Ordering::Release);
-    locations.update_enabled(&vpn_get_state(app.state()))?;
-    let icon = (flag.len() == 16 * 16 * 4).then(|| tauri::image::Image::new_owned(flag, 16, 16));
-    menu.set_icon(icon)
+    Ok(())
 }
 
 // Tauri reads only the first ICO frame (16px). Supply native raster sizes
@@ -658,55 +672,48 @@ fn main() {
         .manage(CloseToTray(AtomicBool::new(true)))
         .manage(Updating::default())
         .setup(|app| {
-            let connect_item =
-                MenuItem::with_id(app, "tray-connect", "Включить VPN", false, None::<&str>)?;
-            let disconnect_item =
-                MenuItem::with_id(app, "tray-disconnect", "Выключить VPN", false, None::<&str>)?;
-            let locations = Submenu::with_id(app, "tray-locations", "Нет локаций", false)?;
-            app.manage(TrayLocations {
-                menu: locations.clone(),
-                connect: connect_item.clone(),
-                available: AtomicBool::new(false),
-            });
-            let quit_item = MenuItem::with_id(app, "tray-quit", "Выйти", true, None::<&str>)?;
-            let first_separator = PredefinedMenuItem::separator(app)?;
-            let second_separator = PredefinedMenuItem::separator(app)?;
-            let tray_menu = Menu::with_items(
+            app.manage(TrayPanel::default());
+            tauri::WebviewWindowBuilder::new(
                 app,
-                &[
-                    &connect_item,
-                    &disconnect_item,
-                    &first_separator,
-                    &locations,
-                    &second_separator,
-                    &quit_item,
-                ],
-            )?;
+                "tray",
+                tauri::WebviewUrl::App("tray.html".into()),
+            )
+            .title("ShadowVPN")
+            .visible(false)
+            .focused(false)
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .inner_size(312.0, 246.0)
+            .build()?;
             let tray_builder = TrayIconBuilder::new()
                 .tooltip("ShadowVPN")
-                .menu(&tray_menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "tray-connect" => {
-                        let _ = app.emit("vpn:tray-action", "connect");
-                    }
-                    "tray-disconnect" => {
-                        let _ = app.emit("vpn:tray-action", "disconnect");
-                    }
-                    id if id.starts_with("location:") => {
-                        let _ = app.emit("vpn:tray-action", id);
-                    }
-                    "tray-quit" => request_exit(app.clone()),
-                    _ => {}
-                })
                 .on_tray_icon_event(|tray, event| {
+                    let app = tray.app_handle();
                     if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
+                        button,
+                        position,
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
                     {
-                        show_main_window(tray.app_handle());
+                        match button {
+                            MouseButton::Left => show_main_window(app),
+                            MouseButton::Right => {
+                                if let Some(window) = app.get_webview_window("tray") {
+                                    *app.state::<TrayPanel>().anchor.lock().unwrap() =
+                                        (position.x, position.y);
+                                    let _ = place_tray(&window, position.x, position.y, false);
+                                    let _ = window.emit_to("tray", "tray:open", ());
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 });
             let tray_scale = app.primary_monitor()?.map_or(1.0, |m| m.scale_factor());
@@ -734,7 +741,6 @@ fn main() {
             };
             let executable = directory.join(name);
             let handle = app.handle().clone();
-            let disconnect_menu_item = disconnect_item.clone();
             let spawner: Spawner = Box::new(move || {
                 let state_handle = handle.clone();
                 let profile_handle = handle.clone();
@@ -742,13 +748,9 @@ fn main() {
                 let ping_handle = handle.clone();
                 let log_handle = handle.clone();
                 let exit_handle = handle.clone();
-                let disconnect_menu_item = disconnect_menu_item.clone();
                 Backend::spawn(
                     &executable,
                     move |state| {
-                        let _ = state_handle.state::<TrayLocations>().update_enabled(&state);
-                        let _ = disconnect_menu_item
-                            .set_enabled(state == "connected" || state == "reconnecting");
                         let _ = state_handle.emit("vpn:state", state);
                     },
                     move |profile| {
@@ -794,6 +796,8 @@ fn main() {
             vpn_vault_save,
             vpn_set_close_to_tray,
             vpn_tray_locations,
+            tray_snapshot,
+            tray_action,
             vpn_device_info,
             vpn_check_update,
             vpn_install_update,
@@ -804,6 +808,19 @@ fn main() {
             vpn_clear_logs
         ])
         .on_window_event(|window, event| {
+            if window.label() == "tray" {
+                match event {
+                    tauri::WindowEvent::Focused(false) => {
+                        let _ = window.hide();
+                    }
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if let tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
                 let _ = window.set_icon(small_icon(*scale_factor));
             }

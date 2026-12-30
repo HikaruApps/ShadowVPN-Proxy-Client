@@ -103,9 +103,10 @@ vm.runInNewContext(fs.readFileSync('src/renderer/tauri-bridge.js', 'utf8'), { wi
   let updateProgress; const stopUpdateProgress = window.vpnApi.onUpdateProgress(value => { updateProgress = value; });
   listeners.get('vpn:update-progress')({ payload: { downloaded: 512, total: 1024 } });
   assert.equal(updateProgress.downloaded, 512); stopUpdateProgress();
-  const entries = [['fi', 'Финляндия | FI']];
-  const flag = Array(16 * 16 * 4).fill(255);
-  await window.vpnApi.setTrayLocations(entries, 'Финляндия', flag);
+  const entries = [['fi', 'Финляндия', 'fi']];
+  const flag = 'fi';
+  await window.vpnApi.setTrayLocations(entries, 'Финляндия', flag, 'fi');
+  assert.equal(calls.at(-1)[1].selected, 'fi');
   assert.equal(calls.at(-1)[0], 'vpn_tray_locations');
   assert.equal(calls.at(-1)[1].entries, entries);
   assert.equal(calls.at(-1)[1].title, 'Финляндия');

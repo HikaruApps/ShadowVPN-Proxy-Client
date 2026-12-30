@@ -351,36 +351,15 @@ function selectProfile(profile) {
   });
 }
 
-// Native Windows menus cannot reliably display regional emoji pairs.
-async function trayFlag(code) {
-  if (!code) return [];
-  try {
-    const image = new Image();
-    image.src = `assets/flags/${code}.svg`;
-    await image.decode();
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 16;
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(image, 0, 0, 16, 16);
-    return Array.from(ctx.getImageData(0, 0, 16, 16).data);
-  } catch { return []; }
-}
-
-let trayRevision = 0;
 let activeTrayLocation = null;
-async function syncTrayLocations() {
-  const revision = ++trayRevision;
+function syncTrayLocations() {
   const selected = serverProfiles.find(p => p.id === selectedGroupId);
   const display = activeTrayLocation || (selected && serverFlagAndName(selected.name));
-  const title = display?.name.split("|")[0].trim() || (selected ? "Локации" : "Нет локаций");
   const entries = serverProfiles.map(profile => {
     const { name, flagCode } = serverFlagAndName(profile.name);
-    const suffix = flagCode ? "  |  " + flagCode.toUpperCase() : "";
-    return [profile.id, (profile === selected ? "✓  " : "　 ") + name + suffix];
+    return [profile.id, name, flagCode];
   });
-  const flag = await trayFlag(display?.flagCode);
-  if (revision !== trayRevision) return;
-  await window.vpnApi.setTrayLocations(entries, title, flag);
+  void window.vpnApi.setTrayLocations(entries, display?.name || "Нет локаций", display?.flagCode || "", selectedGroupId);
 }
 
 function renderServerList() {
